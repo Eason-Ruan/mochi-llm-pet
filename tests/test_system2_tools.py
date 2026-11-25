@@ -21,9 +21,9 @@ from tests.m0.test_task_service import DisplayProbe
 
 
 class LocalBusiness:
-    def __init__(self, path):
+    def __init__(self, path, *, clock=None):
         self.path = path / "business.sqlite3"
-        self.clock = FakeClock()
+        self.clock = FakeClock() if clock is None else clock
         self.tasks = SQLiteTaskService(
             self.clock, DisplayProbe(self.clock), lambda *_, **__: None,
             path=self.path, auto_opportunity=False,

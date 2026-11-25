@@ -454,14 +454,11 @@ def project_input(payload: dict, *, share: bool, document_sources: tuple[str, ..
     for key in ("semantic_chat", "semantic_background"):
         if type(payload.get(key)) is bool:
             data[key] = payload[key]
-    split = selection is not None and bool(selection.section_names)
-    if not split and isinstance(data.get("event"), dict):
-        data["event"].pop("wakes", None)
     data["context"] = (project_context(context, share=share, document_sources=document_sources,
-                                       windows=("last_15m",) if split and selection.activity_15m else (),
-                                       focus_evidence=split and selection.focus_evidence_2m)
+                                       windows=("last_15m",) if selection and selection.activity_15m else (),
+                                       focus_evidence=bool(selection and selection.focus_evidence_2m))
                        if isinstance(context, dict) else {})
-    if split:
+    if selection is not None and selection.uses_sections:
         fields = _initial_fields(selection)
         data["context"] = {k: v for k, v in data["context"].items() if k in fields}
         _deduplicate_wake_data(data)
@@ -483,17 +480,20 @@ def project_business_result(value: dict) -> dict:
 
 
 def project_tool_result(name: str, value: dict, *, share: bool, document_sources: tuple[str, ...] = (),
-                        args: dict | None = None, include_aggregates: bool = True) -> dict:
+                        args: dict | None = None, focus_evidence: bool = False) -> dict:
     result = project_business_result(value)
     if name in {"context_read", "context.read"}:
         for key in ("view", "data"):
             if isinstance(view := value.get(key), dict):
                 request = args or {}
                 requested = request.get("activity_window")
-                windows = _requested_windows(request, view) if include_aggregates else ()
+                windows = _requested_windows(request, view)
+                current_focus = focus_evidence and not any(
+                    request.get(field) for field in ("as_of", "history_start", "history_end", "activity_window")
+                )
                 projected = project_context(view, share=share, document_sources=document_sources,
-                                            windows=windows)
-                if requested and include_aggregates:
+                                            windows=windows, focus_evidence=current_focus)
+                if requested:
                     projected = {k: v for k, v in projected.items() if k in {"as_of", "activity_windows"}}
                 result[key] = projected
     return result

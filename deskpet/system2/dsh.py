@@ -35,7 +35,7 @@ from .prompt import (
     PROMPT_CORE, PROMPT_SECTIONS, PROMPT_VERSION, SPLIT_PROMPT_VERSION, SYSTEM_PROMPT, PromptSelection, select_prompt,
 )
 from .semantic_policy import semantic_background_enabled, text_sharing_allowed
-from .tool_schema import READ_TOOLS, canonical_tool_name, legacy_context_tool_schema
+from .tool_schema import READ_TOOLS, canonical_tool_name
 
 _WIRE_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _PROFILE_VERSION = "mochi-dsh-0.2.2rc2-v3"
@@ -137,7 +137,7 @@ class _Runtime:
             self.port_file = home / "bridge-port"
             route = policy.snapshot.route
             assert route is not None
-            catalog = None if selection is None else {
+            catalog = None if selection is None or not selection.uses_sections else {
                 "version": SPLIT_PROMPT_VERSION, "sections": list(PROMPT_SECTIONS.items()),
             }
             write_system2_profile(
@@ -206,7 +206,7 @@ class _Runtime:
             sources = self._document_sources
         projected = project_tool_result(
             request["name"], value, share=self._share, document_sources=sources,
-            args=args, include_aggregates=self._selection is not None,
+            args=args, focus_evidence=bool(self._selection and self._selection.focus_evidence_2m),
         )
         if sources and active.source == "user" and observed_document_names(projected):
             self.document_disclosed = True
@@ -247,10 +247,11 @@ class _Runtime:
         self.gateway.last_failure = None
         try:
             self._check_active()
+            split = self._selection is not None and self._selection.uses_sections
             self._control("inject", {
                 "admissionId": turn.admission_id, "text": data, "toolNames": sorted(allowed),
-                "promptVersion": None if self._selection is None else self._prompt_version,
-                "sectionNames": () if self._selection is None else self._selection.section_names,
+                "promptVersion": self._prompt_version if split else None,
+                "sectionNames": self._selection.section_names if self._selection is not None else (),
             })
             worker = self._worker
             if worker is None or self.policy.snapshot.route is None:
@@ -400,12 +401,14 @@ class DSHEngine:
                         payload.get("grants") or {}, semantic_background=background
                         and payload.get("semantic_background") is True,
                     )
-            if selection is not None and selection.version == SPLIT_PROMPT_VERSION and (chat or background):
+            if not (chat or background):
+                selection = None
+            if selection is not None and selection.uses_sections:
                 prompt, prompt_version = PROMPT_CORE, SPLIT_PROMPT_VERSION
             else:
-                selection = None
                 prompt, prompt_version = SYSTEM_PROMPT, PROMPT_VERSION
-        fresh = selection is not None or (turn.source == "background" and snapshot.route.provider_kind == BAILIAN)
+        semantic = selection is not None and bool(selection.scope_sections)
+        fresh = semantic or (turn.source == "background" and snapshot.route.provider_kind == BAILIAN)
         # Cloud document sharing is scoped to chat. A local background turn
         # can use the locally approved title sources in its own session.
         document_context = chat or (background and not snapshot.route.is_cloud
@@ -426,14 +429,13 @@ class DSHEngine:
             and self._observation_guard() == marker,
         )
         policy.check()
-        tools = legacy_context_tool_schema(self._tools) if prompt_version == PROMPT_VERSION else self._tools
         identity = sha256(_json({
             "profile": _PROFILE_VERSION, "user": snapshot.user_scope, "receiver": snapshot.route.recipient,
             "model": snapshot.route.model, "route": snapshot.route_generation, "consent": snapshot.consent_generation,
             "activity": generation, "sharable": share, "lock": marker, "private": private,
             "background": background, "chat": chat,
             "prompt_version": prompt_version,
-            "prompt": prompt, "tools": tools,
+            "prompt": prompt, "tools": self._tools,
         }).encode()).hexdigest()
         session_id = "mochi-" + (secrets.token_hex(16) if fresh else identity[:32])
         with self._state:
@@ -445,17 +447,16 @@ class DSHEngine:
             current.close()
         self._root.mkdir(parents=True, mode=0o700, exist_ok=True)
         chat_history_path = None
-        if chat and selection is not None and not private:
+        if chat and semantic and not private:
             chat_history_path = self._root / identity[:32] / "recent-chat.json"
             if not self._recent_chat:
                 self._restore_recent_chat(chat_history_path)
-        # Split turns receive a single projected snapshot. Bailian background
-        # also uses a fresh session when running the legacy comparison prompt.
+        # Semantic turns receive one current snapshot in a fresh session.
         storage = TemporaryDirectory(prefix="mochi-observation-") if private or fresh else None
         path = Path(storage.name) if storage is not None else self._root / identity[:32]
         path.mkdir(mode=0o700, exist_ok=True)
         runtime = _Runtime(
-            path, policy, session_id=session_id, prompt=prompt, tools=tools,
+            path, policy, session_id=session_id, prompt=prompt, tools=self._tools,
             credential=self._credential, share=share, closing=self._closing, document_sources=sources,
             private_storage=storage,
             recent_chat=tuple(self._recent_chat) if (private or fresh) and chat else (),

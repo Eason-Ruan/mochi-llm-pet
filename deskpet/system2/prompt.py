@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from datetime import datetime
 import os
 
-# Retain the full prompt for non-semantic turns, unknown wakes, and rollback.
 PROMPT_VERSION = "system2.zh.v13"
 
 SYSTEM_PROMPT = """你是 Mochi 小猫的 System 2。理解用户的明确指令，判断提醒和专注的时机，通过注册工具与 Mochi 交互。后台唤醒允许保持安静。用用户的语言简短回应。
@@ -124,20 +123,28 @@ _DOMAIN_BY_SECTION = {
 @dataclass(frozen=True)
 class PromptSelection:
     version: str
-    section_names: tuple[str, ...] = ()
+    scope_sections: tuple[str, ...] = ()
     domains: frozenset[str] = frozenset()
     activity_15m: bool = False
     focus_evidence_2m: bool = False
 
     @property
+    def uses_sections(self) -> bool:
+        return self.version == SPLIT_PROMPT_VERSION
+
+    @property
+    def section_names(self) -> tuple[str, ...]:
+        return self.scope_sections if self.uses_sections else ()
+
+    @property
     def text(self) -> str:
-        if self.version == PROMPT_VERSION:
+        if not self.uses_sections:
             return SYSTEM_PROMPT
         return "\n\n".join((PROMPT_CORE, *(PROMPT_SECTIONS[name] for name in self.section_names)))
 
 
 def split_prompt_enabled() -> bool:
-    return os.environ.get("MOCHI_SYSTEM2_SPLIT_PROMPT", "1").strip().lower() in {"1", "true", "on", "yes"}
+    return os.environ.get("MOCHI_SYSTEM2_SPLIT_PROMPT", "0").strip().lower() in {"1", "true", "on", "yes"}
 
 
 def _background_reasons(event):
@@ -219,13 +226,12 @@ def _rechecks_focus_presentation(event, context, phase, functions):
 
 
 def select_prompt(origin, event, context, grants, *, semantic_background=False) -> PromptSelection:
-    """Select static rules and view scopes from trusted events and authorized candidates."""
+    """Derive turn scope from trusted inputs and select the prompt independently."""
     fallback = PromptSelection(PROMPT_VERSION)
-    if not split_prompt_enabled():
-        return fallback
+    version = SPLIT_PROMPT_VERSION if split_prompt_enabled() else PROMPT_VERSION
     if origin == "user":
         if event.get("kind") == "user_message" and "user_message" in event.get("trigger_reasons", ()):
-            return PromptSelection(SPLIT_PROMPT_VERSION, _CHAT_SECTIONS, frozenset({"chat"}))
+            return PromptSelection(version, _CHAT_SECTIONS, frozenset({"chat"}))
         return fallback
     if origin != "background" or not semantic_background or not (reasons := _background_reasons(event)):
         return fallback
@@ -288,7 +294,7 @@ def select_prompt(origin, event, context, grants, *, semantic_background=False) 
         sections.add("presentation")
 
     return PromptSelection(
-        SPLIT_PROMPT_VERSION,
+        version,
         tuple(name for name in PROMPT_SECTIONS if name in sections),
         frozenset(domain for name, domain in _DOMAIN_BY_SECTION.items() if name in sections),
         activity_15m=("tick" in reasons or adjust or "window_estimate" in sections

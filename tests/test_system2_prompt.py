@@ -6,6 +6,11 @@ from deskpet.system2.prompt import (
 from deskpet.system2.semantic_policy import semantic_background_grants
 
 
+@pytest.fixture(autouse=True)
+def opt_into_split_prompt(monkeypatch):
+    monkeypatch.setenv("MOCHI_SYSTEM2_SPLIT_PROMPT", "1")
+
+
 def _context(*, phase=None, auto_adjust=True, **fields):
     return {
         "as_of": "2026-11-25T10:00:00+00:00",
@@ -141,10 +146,20 @@ def test_unknown_background_combinations_fall_back_to_v13(event):
     assert not selection.section_names
 
 
-def test_v13_remains_available_for_nonsemantic_background_and_split_prompt_opt_out(monkeypatch):
+@pytest.mark.parametrize("split_setting", [None, "0"])
+def test_v13_is_used_for_unset_or_disabled_split_prompt(monkeypatch, split_setting):
     event = {"kind": "background", "kinds": ["tick"], "trigger_reasons": ["tick"]}
     assert select_prompt("background", event, _context(), {}).version == PROMPT_VERSION
-    monkeypatch.setenv("MOCHI_SYSTEM2_SPLIT_PROMPT", "0")
-    assert select_prompt("background", event, _context(), {}, semantic_background=True).version == PROMPT_VERSION
+    if split_setting is None:
+        monkeypatch.delenv("MOCHI_SYSTEM2_SPLIT_PROMPT", raising=False)
+    else:
+        monkeypatch.setenv("MOCHI_SYSTEM2_SPLIT_PROMPT", split_setting)
+    phase = {"id": "f1", "version": 1, "kind": "focus", "state": "running"}
+    background = _background(_context(phase=phase), {"kind": "tick", "reason": "tick"})
+    assert background.activity_15m and background.focus_evidence_2m
     chat = {"kind": "user_message", "trigger_reasons": ["user_message"]}
-    assert select_prompt("user", chat, _context(), {}).version == PROMPT_VERSION
+    user = select_prompt("user", chat, _context(), {})
+    assert not user.activity_15m and not user.focus_evidence_2m
+    for selection in (background, user):
+        assert selection.version == PROMPT_VERSION
+        assert selection.text == SYSTEM_PROMPT

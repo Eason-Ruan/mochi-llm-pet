@@ -18,12 +18,18 @@ def wire(case):
     return project_input(data, share=True, selection=selection)[1]["context"]
 
 
-def test_time_windows_and_frames_follow_reason_and_scope():
+@pytest.mark.parametrize("split", [False, True])
+def test_time_windows_and_frames_follow_reason_and_scope(monkeypatch, split):
+    if split:
+        monkeypatch.setenv("MOCHI_SYSTEM2_SPLIT_PROMPT", "1")
+    else:
+        monkeypatch.delenv("MOCHI_SYSTEM2_SPLIT_PROMPT", raising=False)
     chat = wire("chat_hour")
     assert "activity_windows" not in chat and "focus_evidence_2m" not in chat
     tick = wire("quiet_tick")
     assert set(tick["activity_windows"]) == {"last_15m"}
-    assert "focus_evidence_2m" not in tick and "history_1h" not in tick
+    assert "focus_evidence_2m" not in tick
+    assert ("history_1h" in tick) is not split
     focused = wire("focus_entertainment")
     assert len(focused["focus_evidence_2m"]["visual_observations"]) == 3
     assert focused["focus_evidence_2m"]["complete"]
@@ -50,7 +56,8 @@ def test_time_windows_and_frames_follow_reason_and_scope():
     assert "activity_windows" not in outside
 
 
-def test_combined_wakes_keep_one_object_and_distinct_event_bindings():
+def test_combined_wakes_keep_one_object_and_distinct_event_bindings(monkeypatch):
+    monkeypatch.setenv("MOCHI_SYSTEM2_SPLIT_PROMPT", "1")
     data = fixture("elapsed_and_reminder")
     ctx = data["context"]
     ctx["recheck_items"] = deepcopy(ctx["eligible_items"])
@@ -75,7 +82,8 @@ def test_provider_encoded_presentation_keeps_the_intended_channel_and_sound():
 
 
 @pytest.mark.parametrize("defect", ["gap", "late", "previous", "same_time", "truncated", "before_focus"])
-def test_pause_requires_structural_evidence_from_this_focus(defect):
+def test_pause_requires_structural_evidence_from_this_focus(monkeypatch, defect):
+    monkeypatch.delenv("MOCHI_SYSTEM2_SPLIT_PROMPT", raising=False)
     ctx = wire("focus_entertainment")
     assert _pause_evidence_available(ctx)
     evidence = ctx["focus_evidence_2m"]

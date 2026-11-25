@@ -17,7 +17,6 @@ from deskpet.observation_v2.routes import SYSTEM2
 from deskpet.settings import SettingsStore
 
 from .contact_history import recent_contacts
-from .prompt import split_prompt_enabled
 from .semantic_policy import semantic_background_enabled
 
 
@@ -820,11 +819,10 @@ class Scheduler:
         rows = db.execute(self._WAKE_VIEW + """WHERE w.user_scope=? AND w.state='pending' AND w.at<=?
             ORDER BY w.at, w.rowid""", (self.user_scope, _stamp(now))).fetchall()
         events = []
-        split_prompt = split_prompt_enabled()
         for row in rows:
             if ids is not None and row["event_id"] not in ids:
                 continue
-            if (row["scope_review_of"] and not split_prompt) or not self._wake_live(db, row, now, settings):
+            if not self._wake_live(db, row, now, settings):
                 db.execute("UPDATE system2_wakes SET state='cancelled' WHERE event_id=?", (row["event_id"],))
                 continue
             carried = self._scope_review_wakes(db, row["carried_ids"], now, settings) if row["carried_ids"] else ()
@@ -848,7 +846,7 @@ class Scheduler:
 
     def schedule_scope_review(self, admission_id: str, *, trigger_ids: Iterable[str], now: datetime, db=None) -> None:
         """Schedule one fresh review and revalidate the original wakes at claim."""
-        if not semantic_background_enabled() or not split_prompt_enabled():
+        if not semantic_background_enabled():
             return
         with self._transaction(db) as tx:
             event_id = self._event_id("scope_review", admission_id)

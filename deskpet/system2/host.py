@@ -27,7 +27,7 @@ from .dsh_projection import include_candidate_timing_context, project_business_r
 from .intent import (
     chat_grants, materialize_chat_times, proposal_button_grants, ref_id, ref_kind,
 )
-from .prompt import PROMPT_VERSION, SPLIT_PROMPT_VERSION, select_prompt
+from .prompt import PROMPT_VERSION, select_prompt
 from .protocol import EngineReply, ToolAuthority, TurnRequest
 from .semantic_policy import background_grants, semantic_background_enabled, text_sharing_allowed
 from .tool_schema import READ_TOOLS, canonical_tool_name, validate_tool_args
@@ -1006,12 +1006,12 @@ class System2Host:
         changed_scope = False
         active_contact_sent = False
 
-        def needs_new_sections(current, current_grants):
-            if not semantic_background or selection.version != SPLIT_PROMPT_VERSION:
+        def needs_scope_review(current, current_grants):
+            if not semantic_background:
                 return False
             updated = select_prompt(admission.source, admission.event, current, current_grants,
                                     semantic_background=True)
-            return updated.version != selection.version or not set(updated.section_names).issubset(selection.section_names)
+            return not set(updated.scope_sections).issubset(selection.scope_sections)
 
         def bind(current, updated, new_grants):
             nonlocal context, bound
@@ -1035,7 +1035,7 @@ class System2Host:
                     return previous
                 if changed_scope:
                     return {"call_id": call_id, "status": "rejected", "error_code": "STALE_CONTEXT"}
-                proactive = semantic_background and selection.version == SPLIT_PROMPT_VERSION and function in {
+                proactive = semantic_background and function in {
                     "proposal.offer", "reminder.present", "pet.present",
                 }
                 if (proactive and function == "proposal.offer" and isinstance(args, dict)
@@ -1055,7 +1055,7 @@ class System2Host:
                         and isinstance(args, dict) and not args.get("as_of")):
                     current, current_schedule = self._snapshot(admission, self.clock.wall_now(), catalog=catalog)
                     new_grants = chat_grants(intent, current) if semantic_chat else background_grants(current)
-                    if needs_new_sections(current, new_grants):
+                    if needs_scope_review(current, new_grants):
                         changed_scope = True
                         return {"call_id": call_id, "status": "rejected", "error_code": "STALE_CONTEXT"}
                     if semantic_chat or semantic_background or new_grants == grants:
@@ -1065,10 +1065,10 @@ class System2Host:
                     refreshed = True
                 result = self._call(admission, bound, context, grants, name, call_id, args, step_id=step_id,
                                     check_model_policy=check_model_policy, catalog=catalog)
-                if (semantic_background and selection.version == SPLIT_PROMPT_VERSION and function == "context.read"
+                if (semantic_background and function == "context.read"
                         and not args.get("as_of") and not args.get("activity_window")
                         and isinstance(view := result.get("view"), dict)
-                        and needs_new_sections(view, background_grants(view))):
+                        and needs_scope_review(view, background_grants(view))):
                     changed_scope = True
                     return {"call_id": call_id, "status": "rejected", "error_code": "STALE_CONTEXT"}
                 cached[key] = result
