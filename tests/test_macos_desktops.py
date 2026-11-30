@@ -1,8 +1,35 @@
+import os
 from types import SimpleNamespace
 
+import pytest
 from PyQt6.QtCore import QPoint, QRect, Qt
 
 from deskpet.c_ui import macos_desktops as desktops
+from deskpet.c_ui import refine
+
+
+@pytest.mark.parametrize("platform, expected", [("darwin", "1"), ("linux", "")])
+def test_daily_pet_configures_qt_activation_before_creating_application(monkeypatch, platform, expected):
+    option = "QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM"
+    monkeypatch.setenv(option, "")
+    monkeypatch.setattr(refine.sys, "platform", platform)
+    monkeypatch.setattr(refine, "set_dpi_awareness", lambda: None)
+
+    class StopAtApplicationConstruction(Exception):
+        pass
+
+    class Application:
+        @staticmethod
+        def instance():
+            return None
+
+        def __init__(self, argv):
+            assert os.environ[option] == expected
+            raise StopAtApplicationConstruction
+
+    monkeypatch.setattr(refine, "QApplication", Application)
+    with pytest.raises(StopAtApplicationConstruction):
+        refine.run_desktop()
 
 
 def test_follow_display_changes_and_disconnect(monkeypatch):

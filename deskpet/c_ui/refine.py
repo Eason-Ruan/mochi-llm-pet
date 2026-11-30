@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timedelta
 import logging
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -918,6 +919,10 @@ def configure_models(data_dir=None):
 
 def run_desktop(data_dir=None, *, request_screen_recording=False):
     """Launch the daily desktop pet with a single writer for the local profile."""
+    if sys.platform == "darwin":
+        # Qt activates the whole application when Cocoa finishes launching,
+        # even if the pet window has WA_ShowWithoutActivating.
+        os.environ["QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM"] = "1"
     app, data_dir = _desktop_profile(data_dir)
     lock = QLockFile(str(data_dir / "desktop.lock"))
     lock.setStaleLockTime(0)
