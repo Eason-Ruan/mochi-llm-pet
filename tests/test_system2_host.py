@@ -13,7 +13,9 @@ import pytest
 from deskpet import i18n
 from deskpet.c_ui.desktop_system2 import DesktopSystem2
 from deskpet.settings import HabitBehavior
+from deskpet.system2.dsh_projection import project_input
 from deskpet.system2.host import System2Host
+from deskpet.system2.prompt import PROMPT_VERSION, SPLIT_PROMPT_VERSION
 from deskpet.system2.protocol import EngineReply
 from deskpet.system2.tool_schema import validate_tool_args
 from deskpet.system2.tools import System2ToolExecutor
@@ -106,6 +108,57 @@ def test_proposal_button_queued_during_pump_uses_time_of_execution(runtime, monk
         assert rejection.payload["text"] == "已拒绝建议。"
         assert rejection.payload["parts"] == [{"source": "program", "text": "已拒绝建议。"}]
         assert not business.phases.list_phases()
+    finally:
+        host.close()
+
+
+@pytest.mark.parametrize("split_prompt", ["0", "1"])
+def test_expired_painted_offer_is_historical_in_the_model_input(runtime, monkeypatch, split_prompt):
+    monkeypatch.setenv("MOCHI_SYSTEM2_SPLIT_PROMPT", split_prompt)
+    business, create = runtime
+    business.auto_adjust()
+    business.tools.execute_local("phase.start", {"planned_duration_s": 30}, event_id="focus-before-break")
+    business.clock.advance(30)
+    phase = business.phases.current_phase()
+    assert phase.state == "elapsed"
+    offer = business.command("proposal.offer", {
+        "function": "phase.start",
+        "args": {"kind": "short_break", "planned_duration_s": 300,
+                 "previous_phase_id": phase.id, "expected_previous_version": phase.version},
+        "display_text": "休息五分钟？",
+    }, "short-break", origin="agent", versions={f"phase:{phase.id}": phase.version})
+    assert business.tools.permit_presentation(offer.delivery_id)
+    assert business.tools.ack_presentation(offer.delivery_id, displayed=True)
+
+    projected = []
+
+    def model(request, data, _call):
+        assert request.prompt_selection.version == (SPLIT_PROMPT_VERSION if split_prompt == "1" else PROMPT_VERSION)
+        _, wire = project_input(data, share=False, origin=request.source, selection=request.prompt_selection)
+        projected.append(wire["context"])
+        return '{"action":"quiet","reason_code":"awaiting_response"}'
+
+    host = create(model)
+    try:
+        business.clock.advance(90)
+        business.scheduler.poll()
+        assert host.pump()
+        pending, = projected[-1]["recent_contacts"]
+        assert pending["proposal_lifecycle"] == "pending"
+        assert pending["proposal_version"] == offer.actual_version
+        assert pending["passive_entry"] == "proposal_panel"
+        assert [item["id"] for item in projected[-1]["pending_proposals"]] == [offer.view["id"]]
+
+        business.clock.advance(210)
+        business.scheduler.poll()
+        assert host.pump()
+        context = projected[-1]
+        expired, = context["recent_contacts"]
+        assert context["pending_proposals"] == []
+        assert context["recent_decisions"][0]["reason_code"] == "awaiting_response"
+        assert expired == pending | {"proposal_lifecycle": "expired", "passive_entry": "none"}
+        assert expired["response"] == "none" and expired["exposure"] == "painted"
+        assert expired["surfaces"] == [{"channel": "pet_card", "exposure": "painted", "active": True}]
     finally:
         host.close()
 

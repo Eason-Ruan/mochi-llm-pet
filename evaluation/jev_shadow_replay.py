@@ -112,7 +112,7 @@ def _case(id, scenario, tick, expected, annotation, samples, *, focus=False, pen
                              delivery_id="synthetic-proposal", proposal_id="synthetic-proposal",
                              subject_ref="proposal:synthetic-proposal", primary_channel="pet_card", channel="pet_card",
                              exposure="painted", surfaces=[dict(channel="pet_card", active=True, exposure="painted")],
-                             response="none"))
+                             response="none", proposal_lifecycle="pending", proposal_version=1))
     focus_from = at - timedelta(minutes=2)
     gaps = [] if gap is None else [dict(from_at=(START + timedelta(seconds=gap[0])).isoformat(),
                                        to_at=(START + timedelta(seconds=gap[1])).isoformat())]

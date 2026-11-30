@@ -237,7 +237,8 @@ def test_semantic_projection_preserves_decision_evidence_and_separates_user_inte
                   "successor": {"id": "break-1", "kind": "short_break", "version": 1}}
     contact = {"kind": "proposal", "delivery_id": "proposal-ui-1", "at": at,
                "channel": "pet_card", "response": "refused", "response_at": at, "subject_ref": "proposal:1",
-               "primary_channel": "pet_card", "exposure": "painted", "passive_entry": "proposal_panel",
+               "primary_channel": "pet_card", "exposure": "painted", "passive_entry": "none",
+               "proposal_lifecycle": "rejected", "proposal_version": 1,
                "sound_requested": True, "sound_heard": "unknown",
                "surfaces": [{"channel": "pet_card", "exposure": "painted", "active": True}]}
     context = snapshot() | {

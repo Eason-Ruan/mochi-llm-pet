@@ -372,8 +372,11 @@ def _feedback(context, kind, phase, reminder_keys, as_of, last_review, activity_
         if contact_kind == "proposal" and (ref := _local_value(receipt.get("subject_ref"))) and isinstance(ref, str):
             ref = ref.removeprefix("proposal:")
             offer = _mapping(offers.get(ref))
-            if key and key[0] == ref:
+            lifecycle = receipt.get("proposal_lifecycle")
+            if key and key[:2] == (ref, receipt.get("proposal_version")) and lifecycle == "pending":
                 return pending, feedback, same, key, None
+            if feedback == "unanswered":
+                continue
             if not pending and not identities and _matching_offer(offer, kind, phase):
                 same = _same_scene(offer, last_review, activity_key, phase_key, exact=exact)
                 return pending, feedback, same, ref, None

@@ -13,7 +13,7 @@ from deskpet.observation_v2.documents import document_source_allowed, sanitize_d
 from deskpet.observation_v2.state import _KINDS, _REASONS
 from deskpet.observation_v2.vision import validated_scene_elements, validated_visible_changes
 
-from .contact_history import CONTACT_LIMIT
+from .contact_history import CONTACT_LIMIT, PROPOSAL_LIFECYCLES
 
 _CONTEXT_FIELDS = {
     "as_of", "timezone", "trigger_reasons", "items", "habits", "eligible_items", "current_phase",
@@ -288,6 +288,12 @@ def _contact(value: dict) -> dict:
     ):
         if choice := _enum(value.get(key), choices, None):
             result[key] = choice
+    if result.get("kind") == "proposal":
+        if lifecycle := _enum(value.get("proposal_lifecycle"), PROPOSAL_LIFECYCLES, None):
+            result["proposal_lifecycle"] = lifecycle
+        version = value.get("proposal_version")
+        if type(version) is int and version > 0:
+            result["proposal_version"] = version
     if type(value.get("sound_requested")) is bool:
         result["sound_requested"] = value["sound_requested"]
     if "surfaces" in value:

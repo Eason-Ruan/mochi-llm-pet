@@ -271,7 +271,8 @@ def test_pending_and_feedback_require_exact_opportunity_and_real_display():
         "jev_origin_review_at": first.review.as_of, "jev_displayed": True,
     }
     receipt = {"kind": "proposal", "subject_ref": "private-proposal-id", "response": "none",
-               "exposure": "painted", "at": _stamp(NOW, 10)}
+               "exposure": "painted", "at": _stamp(NOW, 10),
+               "proposal_lifecycle": "pending", "proposal_version": 1}
     context["pending_proposals"] = [offer]
     context["recent_contacts"] = [receipt]
     same = _project(context)
@@ -279,6 +280,11 @@ def test_pending_and_feedback_require_exact_opportunity_and_real_display():
     assert same.state["same_opportunity"] is True
     assert same.state["last_feedback"] == "unanswered"
     assert same.local_defer_reason == "pending_offer"
+
+    offer["version"] = 2
+    assert _project(context).state["last_feedback"] is None
+    assert _project(context).local_defer_reason is None
+    offer["version"] = 1
 
     context["eligible_items"] = [_reminder(at)]
     competing = _project(context)
@@ -290,7 +296,10 @@ def test_pending_and_feedback_require_exact_opportunity_and_real_display():
     assert _project(context).local_defer_reason is None
     context["pending_proposals"] = []
     context["jev_feedback_proposals"] = {offer["id"]: offer}
+    receipt["proposal_lifecycle"] = "expired"
+    assert _project(context).state["last_feedback"] is None
     receipt["response"] = "refused"
+    receipt["proposal_lifecycle"] = "rejected"
     context["jev_activity_scope"] = "new-private-task"
     changed = _project(context)
     assert changed.state["last_feedback"] == "refused"

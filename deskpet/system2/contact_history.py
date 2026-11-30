@@ -2,8 +2,11 @@
 from datetime import UTC, datetime, timedelta
 import json
 
+from . import proposals
+
 
 CONTACT_LIMIT = 8
+PROPOSAL_LIFECYCLES = {"pending", "expired", "superseded", "accepted", "rejected", "unknown"}
 _HORIZON = timedelta(hours=1)
 _PASSIVE = {"reminder": "reminder_menu", "proposal": "proposal_panel"}
 _EXPOSURE = {"none": 0, "unknown": 1, "painted": 2, "reported_delivered": 2}
@@ -174,6 +177,22 @@ def _reminders(db, user_scope, since, through):
     return contacts.values()
 
 
+def _proposal_lifecycle(proposal, version, as_of, response_at):
+    if not proposal or proposal.created_at > as_of or version > proposal.version:
+        return "unknown"
+    if proposal.state == "pending":
+        if version != proposal.version:
+            return "superseded"
+        return "expired" if as_of >= proposal.valid_until else "pending"
+    # Retiring an offer increments its version. Older deliveries refer to earlier offers.
+    if version != proposal.version - 1:
+        return "superseded" if version < proposal.version else "unknown"
+    if proposal.state == "expired" or (proposal.state in {"accepted", "rejected"}
+                                        and response_at and response_at > stamp(as_of)):
+        return "expired" if as_of >= proposal.valid_until else "pending"
+    return proposal.state if proposal.state in PROPOSAL_LIFECYCLES else "unknown"
+
+
 def recent_contacts(db, user_scope, as_of):
     since, through = stamp(as_of - _HORIZON), stamp(as_of)
     sound_table = _table(db, "attention_sound_requests")
@@ -181,6 +200,7 @@ def recent_contacts(db, user_scope, as_of):
         WHERE user_scope=? AND requested_at BETWEEN ? AND ?""", (user_scope, since, through))}
         if sound_table else {})
     contacts = list(_reminders(db, user_scope, since, through)) if _table(db, "presentations") else []
+    proposal_tables = _table(db, "system2_proposal_presentations") and _table(db, "system2_proposals")
     stored = db.execute("""SELECT * FROM system2_contacts WHERE user_scope=? AND at BETWEEN ? AND ?
         UNION ALL
         SELECT * FROM system2_contacts WHERE user_scope=? AND at<? AND response_at BETWEEN ? AND ?""",
@@ -199,6 +219,18 @@ def recent_contacts(db, user_scope, as_of):
         if row["response"] and (not row["response_at"] or row["response_at"] <= through):
             contact["response"] = {"rejected": "refused"}.get(row["response"], row["response"])
             contact["response_at"] = row["response_at"]
+        if kind == "proposal":
+            lifecycle = "unknown"
+            delivery = proposals.delivery(db, user_scope, row["delivery_id"]) if proposal_tables else None
+            if delivery is not None:
+                proposal_id = delivery["proposal_id"]
+                proposal, _ = proposals.get(db, user_scope, proposal_id)
+                version = delivery["proposal_version"]
+                contact["proposal_version"] = version
+                lifecycle = _proposal_lifecycle(proposal, version, as_of, row["response_at"])
+            contact["proposal_lifecycle"] = lifecycle
+            if lifecycle != "pending":
+                contact["passive_entry"] = "none"
         previously_requested = (sound_table and row["at"] < since and db.execute("""SELECT 1
             FROM attention_sound_requests WHERE user_scope=? AND delivery_id=? AND requested_at<=?""",
             (user_scope, row["delivery_id"], through)).fetchone())

@@ -11,6 +11,7 @@ from deskpet.observation_v2.context import ObservationContextReader
 from deskpet.observation_v2.pipeline import ObservationStore
 from deskpet.observation_v2.state import Observation
 from deskpet.settings import SettingsStore
+from deskpet.system2 import proposals
 from deskpet.system2.items import ItemService
 from deskpet.system2.protocol import ToolAuthority
 from deskpet.system2.scheduler import Scheduler
@@ -323,17 +324,40 @@ def test_semantic_proposal_works_without_observation_or_slot_and_records_paint(b
     contact, = business.scheduler.snapshot(business.clock.wall_now())["recent_contacts"]
     assert contact["subject_ref"] == offer.view["id"]
     assert contact["exposure"] == "painted" and contact["response"] == "none"
+    assert contact["proposal_lifecycle"] == "pending"
     assert gateway.dismiss_presentation(offer.delivery_id)
     dismissed, = business.scheduler.snapshot(business.clock.wall_now())["recent_contacts"]
     assert dismissed["response"] == "dismissed"
     assert dismissed["at"] == contact["at"]
+    business.clock.advance(1)
     decision = business.command("proposal.resolve", {"id": offer.view["id"], "answer": "reject",
                                                        "expected_version": offer.view["version"]}, "refuse-shown")
     assert decision.status == "applied"
     refused, = business.scheduler.snapshot(business.clock.wall_now())["recent_contacts"]
     assert refused["response"] == "refused" and refused["primary_channel"] == "pet_card"
+    assert refused["proposal_lifecycle"] == "rejected" and refused["passive_entry"] == "none"
+    before_reply, = business.scheduler.snapshot(business.clock.wall_now() - timedelta(seconds=1))["recent_contacts"]
+    assert before_reply == contact
     assert not gateway.dismiss_presentation(offer.delivery_id)
     assert business.phases.current_phase() is None
+
+
+def test_proposal_contact_uses_delivery_version_for_legacy_rows(business):
+    business.auto_adjust()
+    offer = business.command("proposal.offer", _offer(), "legacy-exposure", origin="agent")
+    gateway = business.gateway()
+    assert gateway.permit_presentation(offer.delivery_id)
+    assert gateway.ack_presentation(offer.delivery_id, displayed=True)
+    with gateway._transaction() as db:
+        db.execute("UPDATE system2_contacts SET occurrence_id=NULL, exposure=NULL WHERE delivery_id=?",
+                   (offer.delivery_id,))
+        proposal, _ = proposals.get(db, gateway.user_scope, offer.view["id"])
+        proposals.save(db, gateway.user_scope, proposal.model_copy(update={"version": 2}))
+    contact, = business.scheduler.snapshot(business.clock.wall_now())["recent_contacts"]
+    assert contact["proposal_version"] == offer.actual_version == 1
+    assert contact["proposal_lifecycle"] == "superseded" and contact["passive_entry"] == "none"
+    assert contact["response"] == "none" and contact["exposure"] == "painted"
+    assert business.tools.pending_proposals()[0]["version"] == 2
 
 
 def test_quiet_proposals_leave_badge_and_panel_unchanged(business):
