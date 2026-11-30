@@ -6,6 +6,9 @@ from deskpet.system2.prompt import (
 from deskpet.system2.semantic_policy import semantic_background_grants
 
 
+_ACTIONABLE_PET_CARD = 'presentation={"level":"actionable","channel":"pet_card","sound":false}'
+
+
 def _context(*, phase=None, auto_adjust=True, **fields):
     return {
         "as_of": "2026-11-25T10:00:00+00:00",
@@ -43,6 +46,7 @@ def test_focus_wakes_can_suggest_starting_when_no_phase_exists(kind, reason):
     assert selection.version == SPLIT_PROMPT_VERSION
     assert "focus_adjustment" in selection.section_names
     assert "focus_entertainment" not in selection.section_names
+    assert _ACTIONABLE_PET_CARD in selection.text
     assert selection.activity_15m
     assert not selection.focus_evidence_2m
 
@@ -55,6 +59,7 @@ def test_tick_adds_raw_pause_evidence_only_for_authorized_running_focus(state, a
     selection = _background(_context(phase=phase, auto_adjust=auto_adjust), {"kind": "tick", "reason": "tick"})
     assert selection.activity_15m
     assert ("focus_adjustment" in selection.section_names) == auto_adjust
+    assert (_ACTIONABLE_PET_CARD in selection.text) == auto_adjust
     assert ("focus_entertainment" in selection.section_names) == expects_evidence
     assert selection.focus_evidence_2m == expects_evidence
 
@@ -70,6 +75,17 @@ def test_pause_evidence_requires_grant_for_current_phase():
     assert "focus_adjustment" in selection.section_names
     assert "focus_entertainment" not in selection.section_names
     assert not selection.focus_evidence_2m
+
+
+def test_phase_elapsed_without_successor_loads_actionable_focus_suggestion():
+    predecessor = {"id": "break", "version": 2, "kind": "short_break"}
+    context = _context(phase_predecessor=predecessor)
+    selection = _background(context, {
+        "kind": "recheck", "reason": "phase_elapsed",
+        "phase_elapsed": {"phase_id": predecessor["id"], "phase_version": predecessor["version"]},
+    })
+    assert "focus_adjustment" in selection.section_names
+    assert _ACTIONABLE_PET_CARD in selection.text
 
 
 def test_multi_reason_union_is_ordered_and_deduplicated_when_successor_started():
@@ -143,7 +159,9 @@ def test_unknown_background_combinations_fall_back_to_v13(event):
 
 def test_v13_remains_available_for_nonsemantic_background_and_split_prompt_opt_out(monkeypatch):
     event = {"kind": "background", "kinds": ["tick"], "trigger_reasons": ["tick"]}
-    assert select_prompt("background", event, _context(), {}).version == PROMPT_VERSION
+    selection = select_prompt("background", event, _context(), {})
+    assert selection.version == PROMPT_VERSION
+    assert _ACTIONABLE_PET_CARD in selection.text
     monkeypatch.setenv("MOCHI_SYSTEM2_SPLIT_PROMPT", "0")
     assert select_prompt("background", event, _context(), {}, semantic_background=True).version == PROMPT_VERSION
     chat = {"kind": "user_message", "trigger_reasons": ["user_message"]}
