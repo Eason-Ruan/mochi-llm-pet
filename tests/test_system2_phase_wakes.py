@@ -123,6 +123,106 @@ def test_natural_focus_and_break_include_confirmed_habit_successors_once(desktop
     assert not runtime.host.pump()
 
 
+def elapsed_focus(env, phase_id):
+    previous = start(env, phase_id, planned_duration_s=20)
+    env.clock.advance(20)
+    env.sessions.pump()
+    elapsed = env.sessions.current_phase()
+    assert elapsed.id == previous.id and elapsed.state == "elapsed"
+    return elapsed
+
+
+def offer_fresh_focus(invoke):
+    return invoke("proposal.offer", "fresh-focus", {
+        "function": "phase.start", "args": {"kind": "focus", "planned_duration_s": 900},
+        "display_text": "开启一段新的专注？",
+    })
+
+
+def test_background_proposal_starts_fresh_focus_after_elapsed_focus_on_acceptance(desktop):
+    runtime, env, engine, _ = desktop
+    elapsed = elapsed_focus(env, "focus")
+    intervals = env.sessions.list_focus_intervals(elapsed.id)
+    interval, = intervals
+    assert interval.ended_at == elapsed.ended_at and interval.seconds == 20
+    offers = []
+
+    def offer(turn, invoke):
+        assert turn["context"]["current_phase"]["id"] == elapsed.id
+        offers.append(offer_fresh_focus(invoke))
+
+    engine.action = offer
+    assert runtime.host.pump()
+    offered, = offers
+    assert offered["status"] == "pending", offered
+    proposal, = runtime.host.pending_proposals()
+    assert proposal["expected_versions"] == {f"phase:{elapsed.id}": elapsed.version}
+    assert env.sessions.current_phase() == elapsed
+    assert env.sessions.list_phases() == [elapsed]
+
+    runtime.host.resolve_proposal(proposal["id"], "accept", version=proposal["version"], event_id="accepted")
+    assert runtime.host.pump()
+    active = env.sessions.current_phase()
+    assert active.id != elapsed.id
+    assert (active.kind, active.state, active.source, active.planned_duration_s) == ("focus", "running", "proposal", 900)
+    assert env.sessions.get_phase(elapsed.id) == elapsed
+    assert env.sessions.list_focus_intervals(elapsed.id) == intervals
+    assert not runtime.host.pending_proposals()
+
+    review = env.sessions.apply_phase(PhaseCommand(
+        command_id="review-prior-focus", phase_id=elapsed.id, kind="review", expected_version=elapsed.version,
+        payload={"confirmed_outcomes": ["完成草稿"]},
+    ))
+    assert review.status == "applied" and review.view.confirmed_outcomes == ("完成草稿",)
+    assert env.sessions.current_phase() == active
+
+
+def test_delayed_background_offer_cannot_use_a_newer_elapsed_focus(desktop):
+    runtime, env, engine, _ = desktop
+    original = elapsed_focus(env, "original-focus")
+    offers = []
+
+    def delayed_offer(turn, invoke):
+        assert turn["context"]["current_phase"]["id"] == original.id
+        elapsed_focus(env, "newer-focus")
+        offers.append(offer_fresh_focus(invoke))
+
+    engine.action = delayed_offer
+    assert runtime.host.pump()
+    offered, = offers
+    assert offered.get("error_code") == "STALE_TASK", offered
+    assert not runtime.host.pending_proposals()
+
+
+@pytest.mark.parametrize("change", ["newer_focus", "review"])
+def test_accepting_fresh_focus_proposal_rechecks_elapsed_focus(desktop, monkeypatch, change):
+    runtime, env, engine, _ = desktop
+    original = elapsed_focus(env, "original-focus")
+    engine.action = lambda _turn, invoke: offer_fresh_focus(invoke)
+    assert runtime.host.pump()
+    proposal, = runtime.host.pending_proposals()
+
+    if change == "newer_focus":
+        current = elapsed_focus(env, "newer-focus")
+    else:
+        reviewed = env.sessions.apply_phase(PhaseCommand(
+            command_id="review-original-focus", phase_id=original.id, kind="review",
+            expected_version=original.version, payload={"confirmed_outcomes": ["完成草稿"]},
+        ))
+        assert reviewed.status == "applied"
+        current = reviewed.view
+
+    # Exercise the resolution check even if no presentation or pending-card sweep ran.
+    with monkeypatch.context() as no_sweep:
+        no_sweep.setattr(runtime.host, "_pending_proposals", lambda _as_of: ())
+        runtime.host.resolve_proposal(proposal["id"], "accept", version=proposal["version"], event_id="accepted")
+        assert runtime.host.pump()
+    reply, = runtime.host.ui_events()
+    assert reply.payload["error_code"] == "STALE_TASK", reply.payload
+    assert env.sessions.current_phase() == current
+    assert not runtime.host.pending_proposals()
+
+
 @pytest.mark.parametrize("named", [False, True])
 def test_proposal_can_continue_only_the_authoritative_elapsed_phase(desktop, named):
     runtime, env, engine, _ = desktop

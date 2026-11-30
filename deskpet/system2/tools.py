@@ -720,13 +720,24 @@ class System2ToolExecutor:
             if predicate(proposal):
                 self._retire_proposal(db, scope, proposal, "superseded")
 
+    @staticmethod
+    def _elapsed_focus_ref(phase):
+        if phase and phase.kind == "focus" and phase.state == "elapsed":
+            return f"phase:{phase.id}"
+        return None
+
     def _proposal_is_stale(self, db, proposal):
         if proposal.function == "phase.start":
             active = self.phases.current_phase_in_transaction(db)
             if active and active.state in ("running", "paused"):
                 return True
-            if proposal.args.get("previous_phase_id") and self.phases.phase_start_error(db, proposal.args, active):
-                return True
+            if proposal.args.get("previous_phase_id"):
+                if self.phases.phase_start_error(db, proposal.args, active, source="proposal"):
+                    return True
+            elif proposal.args.get("kind", "focus") == "focus":
+                bound_phase = next((ref for ref in proposal.expected_versions if ref.startswith("phase:")), None)
+                if bound_phase != self._elapsed_focus_ref(active):
+                    return True
         return any(self._actual_version(db, ref) != version for ref, version in proposal.expected_versions.items())
 
     def _expire_proposals(self, db, scope, now):
@@ -789,16 +800,22 @@ class System2ToolExecutor:
                 and authority.opportunity_id != opportunity):
             return _rejected(call_id, "STALE_CONTEXT")
         active = self.phases.current_phase_in_transaction(db)
+        kind = payload.get("kind", "focus") if function == "phase.start" else None
         if function == "phase.start":
             error = None
             if active and active.state in ("running", "paused"):
                 error = "INVALID_TRANSITION"
             elif semantic or payload.get("previous_phase_id"):
-                error = self.phases.phase_start_error(db, payload, active)
+                error = self.phases.phase_start_error(db, payload, active, source="proposal")
             if error:
                 return _rejected(call_id, error, subject_ref=f"phase:{active.id}" if active else None,
                                  actual_version=active.version if active else None, view=_model_view(active))
-        kind = payload.get("kind", "focus") if function == "phase.start" else None
+            elapsed_ref = self._elapsed_focus_ref(active)
+            if elapsed_ref and kind == "focus" and not payload.get("previous_phase_id"):
+                if authority.origin != "user" and authority.expected_versions.get(elapsed_ref) != active.version:
+                    return _rejected(call_id, "STALE_TASK")
+                # The elapsed focus is a condition for the offer, separate from the command targets.
+                versions[elapsed_ref] = active.version
         phase = (active.id, active.state) if active else None
         if semantic:
             if phase is None and function == "phase.start":

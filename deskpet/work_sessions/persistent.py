@@ -21,7 +21,7 @@ from deskpet.task_service.sqlite import read_task, task_table_exists, transition
 
 from .models import (
     AdjustInput, CreditRecoveryInput, CreditSleepInput, DetailsInput, FocusInterval, HabitRun,
-    LinksInput, PhaseCommand, PhaseResult, PhaseView, ReassignInput, RecoveryInterval,
+    LinksInput, PhaseCommand, PhaseResult, PhaseSource, PhaseView, ReassignInput, RecoveryInterval,
     ReviewInput, StartInput,
 )
 
@@ -678,13 +678,14 @@ class PersistentWorkSessionService:
             return self._end(db, current, ReviewInput(), tick, skipped_break=True)
         return self._pause_resume(db, current, command.kind, tick)
 
-    def _start_predecessor(self, db, args, active, *, allow_new_focus=False):
+    def _start_predecessor(self, db, args, active, *, source: PhaseSource):
         previous = self._get(db, args.previous_phase_id) if args.previous_phase_id else None
         if args.previous_phase_id and (previous is None or previous.version != args.expected_previous_version):
             raise Rejected(ErrorCode.STALE_TASK)
         if active:
             # An elapsed focus stays active so it can be reviewed or extended.
-            fresh_focus = allow_new_focus and previous is None and args.kind == "focus"
+            fresh_focus = (source in ("manual", "chat", "proposal")
+                           and previous is None and args.kind == "focus")
             follow_with_break = previous is not None and previous.id == active.id and args.kind != "focus"
             if active.state != "elapsed" or active.kind != "focus" or not (fresh_focus or follow_with_break):
                 raise Rejected(ErrorCode.INVALID_TRANSITION)
@@ -695,10 +696,10 @@ class PersistentWorkSessionService:
             raise Rejected(ErrorCode.STALE_TASK)
         return previous
 
-    def phase_start_error(self, db, payload, active):
+    def phase_start_error(self, db, payload, active, *, source: PhaseSource):
         """Validate the same transition a later proposal acceptance will execute."""
         try:
-            self._start_predecessor(db, StartInput.model_validate(payload), active)
+            self._start_predecessor(db, StartInput.model_validate(payload), active, source=source)
         except Rejected as exc:
             return exc.code
         except ValidationError:
@@ -706,7 +707,7 @@ class PersistentWorkSessionService:
         return None
 
     def _start(self, db, command, args, tick, active):
-        previous = self._start_predecessor(db, args, active, allow_new_focus=command.source in ("manual", "chat"))
+        previous = self._start_predecessor(db, args, active, source=command.source)
         defaults = self._defaults(db)
         if args.issue_links and not defaults["link_issues"]:
             raise Rejected(ErrorCode.INVALID_TRANSITION)
