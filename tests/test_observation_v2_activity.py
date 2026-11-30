@@ -3,6 +3,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -191,6 +192,48 @@ def test_native_sampler_isolated_failures_and_locked_foreground(monkeypatch):
     assert result.idle_s is result.app_name is None
     assert result.system_sampled_at == result.observed_at
     assert sampler.errors == {"idle": "OSError"}
+
+
+def test_mac_foreground_and_browser_verification_process_activation_changes(monkeypatch):
+    mochi = SimpleNamespace(
+        processIdentifier=lambda: 12345,
+        localizedName=lambda: "Mochi",
+        bundleIdentifier=lambda: "io.github.mochi.deskpet",
+    )
+    chrome = SimpleNamespace(
+        processIdentifier=lambda: 67890,
+        localizedName=lambda: "Google Chrome",
+        bundleIdentifier=lambda: "com.google.Chrome",
+        bundleURL=lambda: SimpleNamespace(path=lambda: "/Applications/Google Chrome.app"),
+    )
+    state = SimpleNamespace(frontmost=mochi, pending=mochi)
+    workspace = SimpleNamespace(frontmostApplication=lambda: state.frontmost)
+
+    def run_loop(mode, seconds, return_after_source):
+        assert mode == "default" and 0 < seconds < 0.01 and not return_after_source
+        state.frontmost = state.pending
+
+    monkeypatch.setitem(sys.modules, "AppKit", SimpleNamespace(
+        NSWorkspace=SimpleNamespace(sharedWorkspace=lambda: workspace),
+    ))
+    monkeypatch.setitem(sys.modules, "CoreFoundation", SimpleNamespace(
+        kCFRunLoopDefaultMode="default", CFRunLoopRunInMode=run_loop,
+    ))
+    monkeypatch.setitem(sys.modules, "Quartz", SimpleNamespace(
+        kCGWindowListOptionOnScreenOnly=1, kCGWindowListExcludeDesktopElements=2, kCGNullWindowID=0,
+        CGWindowListCopyWindowInfo=lambda *_args: [],
+    ))
+    monkeypatch.setattr(module, "_mac_session", lambda: (False, "session"))
+    monkeypatch.setattr(module, "_mac_idle", lambda: 0.0)
+    sampler = NativeActivitySampler()
+    sampler.platform = "darwin"
+
+    assert sampler.sample().app_name == "Mochi"
+    state.pending = chrome
+    assert sampler.sample().app_name == "Google Chrome"
+    assert module._mac_active_bundle_path("com.google.Chrome") == "/Applications/Google Chrome.app"
+    state.pending = mochi
+    assert module._mac_active_bundle_path("com.google.Chrome") is None
 
 
 @pytest.mark.parametrize("title, private", [

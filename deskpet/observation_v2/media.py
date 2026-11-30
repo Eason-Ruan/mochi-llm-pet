@@ -16,7 +16,8 @@ from mss.exception import ScreenShotError
 from PIL import Image
 
 from .activity import (
-    _DEFAULT_EXCLUDED_APPS, _SENSITIVE_TITLE_WORDS, ActivitySample, _is_browser, _page_domain, _private_title,
+    _DEFAULT_EXCLUDED_APPS, _SENSITIVE_TITLE_WORDS, ActivitySample, _is_browser, _mac_frontmost_application,
+    _page_domain, _private_title,
 )
 from .desktop_capture import (
     DesktopCaptureRestricted as DesktopCaptureRestricted,
@@ -86,7 +87,7 @@ def _mac_window(window_id: int) -> Image.Image:
 
     if not Quartz.CGPreflightScreenCaptureAccess():
         raise DesktopCaptureRestricted("Screen recording permission is required", reason="screen_recording_permission_denied")
-    app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+    app = _mac_frontmost_application()
     if app is None:
         raise RuntimeError("No foreground window")
     windows = Quartz.CGWindowListCopyWindowInfo(

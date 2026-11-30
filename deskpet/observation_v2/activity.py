@@ -640,10 +640,19 @@ class NativeActivitySampler:
         return None, None, None
 
 
-def _mac_active_bundle_path(bundle_id: str) -> str | None:
+def _mac_frontmost_application():
     import AppKit
+    from CoreFoundation import CFRunLoopRunInMode, kCFRunLoopDefaultMode
 
-    app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+    workspace = AppKit.NSWorkspace.sharedWorkspace()
+    # The headless collector sleeps between polls, so let AppKit process
+    # pending activation changes on its run loop before checking focus.
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.001, False)
+    return workspace.frontmostApplication()
+
+
+def _mac_active_bundle_path(bundle_id: str) -> str | None:
+    app = _mac_frontmost_application()
     if app is None or app.bundleIdentifier() != bundle_id:
         return None
     bundle = app.bundleURL()
@@ -711,11 +720,10 @@ def _mac_session() -> tuple[bool | None, str | None]:
 
 
 def _mac_foreground() -> tuple[str | None, int | None, str | None, str | None]:
-    import AppKit
     import Quartz
     from deskpet.perception.macos import window_infos
 
-    app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+    app = _mac_frontmost_application()
     if app is None:
         return None, None, None, None
     pid = app.processIdentifier()

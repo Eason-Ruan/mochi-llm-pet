@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .activity import (
     _SENSITIVE_TITLE_WORDS, ActivitySample, _app_excluded, _domain_excluded, _excluded_app_rules, _excluded_domain_rules,
-    _is_browser, _mac_session, _mochi_process, _page_domain, _private_title,
+    _is_browser, _mac_frontmost_application, _mac_session, _mochi_process, _page_domain, _private_title,
 )
 from .documents import is_mochi_app
 
@@ -325,7 +325,7 @@ def _occlusion_masks(rows, windows: dict[int, _Window], screenshot_overlays: set
     return frozenset(masks)
 
 
-def _window_inventory(content, Quartz, workspace, displays: tuple[_Display, ...], sample: ActivitySample,
+def _window_inventory(content, Quartz, displays: tuple[_Display, ...], sample: ActivitySample,
                       app_rules, domain_rules, foreground_excluded: bool) -> tuple[
     dict[int, _Window], int | None, _Window | None, frozenset[_Bounds],
 ]:
@@ -337,7 +337,7 @@ def _window_inventory(content, Quartz, workspace, displays: tuple[_Display, ...]
         raise DesktopCaptureRestricted("The on-screen window inventory is unavailable",
                                        reason="desktop_window_inventory_unverified")
     by_id = {row.get("kCGWindowNumber"): row for row in rows}
-    foreground = workspace.frontmostApplication()
+    foreground = _mac_frontmost_application()
     front_pid = foreground.processIdentifier() if foreground is not None else None
     front_id = next((window_id for window_id, row in by_id.items()
                      if row.get("kCGWindowOwnerPID") == front_pid and row.get("kCGWindowLayer") == 0
@@ -406,11 +406,11 @@ def _shareable_content(shareable, *, exclude_desktop: bool, reason: str = "filte
     return callback.result(time.monotonic() + _NATIVE_TIMEOUT_S, reason=reason)
 
 
-def _inventory(shareable, Quartz, workspace, sample, app_rules, domain_rules, foreground_excluded):
+def _inventory(shareable, Quartz, sample, app_rules, domain_rules, foreground_excluded):
     content = _shareable_content(shareable, exclude_desktop=True)
     displays = _display_inventory(content, Quartz)
     windows, front_pid, foreground, masks = _window_inventory(
-        content, Quartz, workspace, displays, sample, app_rules, domain_rules, foreground_excluded,
+        content, Quartz, displays, sample, app_rules, domain_rules, foreground_excluded,
     )
     return displays, windows, front_pid, foreground, masks
 
@@ -545,8 +545,7 @@ def _capture_macos(sample: ActivitySample, app_rules: tuple[str, ...], domain_ru
     session = (False, sample.session_id)
     if _mac_session() != session:
         raise DesktopCaptureRestricted("The desktop session could not be verified", reason="desktop_session_unverified")
-    workspace = AppKit.NSWorkspace.sharedWorkspace()
-    inventory = _inventory(SCShareableContent, Quartz, workspace, sample, app_rules, domain_rules, foreground_excluded)
+    inventory = _inventory(SCShareableContent, Quartz, sample, app_rules, domain_rules, foreground_excluded)
     displays, windows, _, foreground, masks = inventory
     ordered, sizes, columns, first_label = _layout(displays, foreground)
 
@@ -581,7 +580,7 @@ def _capture_macos(sample: ActivitySample, app_rules: tuple[str, ...], domain_ru
     captured_at = datetime.now(UTC)
     if not Quartz.CGPreflightScreenCaptureAccess():
         raise DesktopCaptureRestricted("Screen recording permission is required", reason="screen_recording_permission_denied")
-    after = _inventory(SCShareableContent, Quartz, workspace, sample, app_rules, domain_rules, foreground_excluded)
+    after = _inventory(SCShareableContent, Quartz, sample, app_rules, domain_rules, foreground_excluded)
     if _mac_session() != session:
         raise DesktopCaptureRestricted("The desktop session changed during capture", reason="desktop_session_unverified")
     if not _capture_inventory_matches(inventory, after):

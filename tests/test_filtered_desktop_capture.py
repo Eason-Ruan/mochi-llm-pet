@@ -58,11 +58,17 @@ def _dock_background(state):
 def native_capture(monkeypatch):
     state = SimpleNamespace(windows=[], requested=[], inventory_calls=0, deny_permission=False, fail_image=False,
                             session=(False, "console"), display_ids=(1, 2), after_capture=None, front_pid=80,
-                            applications={}, quartz_only=set(), sck_only=set(),
+                            observed_front_pid=80, applications={}, quartz_only=set(), sck_only=set(),
                             single_requested=[], dock_image=None, raw_requested=[],
                             screens={1: (0, 0, 1200, 800, 2400, 1600), 2: (1200, 0, 1200, 800, 2400, 1600)})
     displays = {index: SimpleNamespace(displayID=lambda index=index: index) for index in (1, 2)}
-    workspace = SimpleNamespace(frontmostApplication=lambda: SimpleNamespace(processIdentifier=lambda: state.front_pid))
+    workspace = SimpleNamespace(
+        frontmostApplication=lambda: SimpleNamespace(processIdentifier=lambda: state.observed_front_pid),
+    )
+    core_foundation = SimpleNamespace(
+        kCFRunLoopDefaultMode="default",
+        CFRunLoopRunInMode=lambda *_args: setattr(state, "observed_front_pid", state.front_pid),
+    )
 
     def display_bounds(index):
         x, y, width, height, _, _ = state.screens[index]
@@ -174,7 +180,10 @@ def native_capture(monkeypatch):
         SCStreamConfiguration=SimpleNamespace(alloc=lambda: SimpleNamespace(init=Config)),
         SCScreenshotManager=SimpleNamespace(captureImageWithFilter_configuration_completionHandler_=capture),
     )
-    for name, module in (("Quartz", quartz), ("AppKit", appkit), ("ScreenCaptureKit", screen_capture_kit)):
+    for name, module in (
+        ("Quartz", quartz), ("AppKit", appkit), ("CoreFoundation", core_foundation),
+        ("ScreenCaptureKit", screen_capture_kit),
+    ):
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(desktop_capture, "_mac_session", lambda: state.session)
     state.config = Config
@@ -452,6 +461,7 @@ def test_unrelated_excluded_window_changes_do_not_drop_ordinary_chrome(native_ca
     ("newly_occluded", "desktop_inventory_changed"),
     ("new_allowed_window", "desktop_inventory_changed"),
     ("newly_private", "desktop_inventory_changed"),
+    ("foreground", "desktop_inventory_changed"),
     ("display", "desktop_inventory_changed"),
     ("session", "desktop_session_unverified"),
 ])
@@ -465,6 +475,8 @@ def test_rejects_changed_post_capture_inventory_without_returning_pixels(native_
             native_capture.windows.append(_native_window(9, 85, 1300))
         elif changed == "newly_private":
             native_capture.windows[:] = [_native_window(8, 80, 50, title="Private Browsing")]
+        elif changed == "foreground":
+            native_capture.front_pid = 85
         elif changed == "display":
             native_capture.display_ids = (1,)
         else:
