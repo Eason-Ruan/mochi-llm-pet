@@ -17,6 +17,7 @@ from deskpet.settings import HabitBehavior, SettingsConflict
 from deskpet.work_sessions.models import PhaseCommand, PhaseResult, PhaseView
 
 from . import proposals
+from .admission import fence_proposal_button
 from .protocol import ToolAuthority
 from .semantic_policy import semantic_background_enabled
 from .tool_schema import (
@@ -969,6 +970,8 @@ class System2ToolExecutor:
         self._release_proposal_delivery(db, scope, proposal_id)
         if result.status == "applied":
             self._proposal_response(db, scope, proposal, "accepted", now)
+            if self.authorization is None:
+                fence_proposal_button(db, proposal.function, payload, authority)
         return display_result
 
     def _amend(self, proposal, amendments):

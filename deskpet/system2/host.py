@@ -23,7 +23,7 @@ from deskpet.observation_v2.routes import SYSTEM2
 from deskpet.settings import SettingsStore
 from deskpet.timezones import resolve_timezone
 
-from .admission import AdmissionStore, json_text, stable_id, timestamp
+from .admission import AdmissionStore, action_fence_target, json_text, stable_id, timestamp
 from .dsh_projection import include_candidate_timing_context, project_business_result, window_within_range
 from .intent import (
     chat_grants, materialize_chat_times, proposal_button_grants, ref_id, ref_kind,
@@ -334,9 +334,12 @@ class System2Host:
         self._stopping = Event()
         self._background_suspended = Event()
         self._awake = Event()
-        self._pump_lock = Lock()
+        self._proposal_awake = Event()
+        self._model_pump_lock = Lock()
+        self._proposal_pump_lock = Lock()
         self._lifecycle_lock = Lock()
         self._worker = None
+        self._proposal_worker = None
         self._maintenance = None
         self._jev = JevShadow(self._store, self.clock, self._jev_context, self._stopping,
                               settings_provider=jev_settings_provider, client=jev_client)
@@ -394,7 +397,7 @@ class System2Host:
         admission_id = self._store.submit(
             self._user_event(event_id, now, "proposal_button", proposal_id), intent, now, self._ttl,
         )
-        self._awake.set()
+        self._proposal_awake.set()
         return admission_id
 
     def supersede_for_direct_action(self, function, *, subject_ref=None, event_id=None):
@@ -404,8 +407,8 @@ class System2Host:
 
     def fence_local(self, db, function, args, event_id):
         """Order an applied local event and matching queued model effects in one transaction."""
-        subject = next((args[key] for key in ("id", "item_id", "occurrence_id") if key in args), None)
-        self._store.supersede_direct(canonical_tool_name(function), ref_id(subject), event_id, db=db)
+        function = canonical_tool_name(function)
+        self._store.supersede_direct(function, action_fence_target(function, args), event_id, db=db)
         self._awake.set()
 
     @staticmethod
@@ -455,21 +458,26 @@ class System2Host:
         with self._lifecycle_lock:
             if self._worker is not None or self._stopping.is_set():
                 return
-            self._worker = Thread(target=self._work, name="mochi-system2", daemon=True)
+            self._worker = Thread(target=self._work, kwargs={"proposal_buttons": False},
+                                  name="mochi-system2", daemon=True)
+            self._proposal_worker = Thread(target=self._work, kwargs={"proposal_buttons": True},
+                                           name="mochi-system2-proposals", daemon=True)
             self._worker.start()
+            self._proposal_worker.start()
             if self.scheduler is not None and self._manage_scheduler:
                 self._maintenance = Thread(target=self._schedule, name="mochi-system2-wakes", daemon=True)
                 self._maintenance.start()
 
-    def _work(self):
+    def _work(self, *, proposal_buttons):
+        awake = self._proposal_awake if proposal_buttons else self._awake
         while not self._stopping.is_set():
+            awake.clear()
             try:
-                if self.pump():
+                if self._pump_lane(proposal_buttons=proposal_buttons):
                     continue
             except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
                 log.warning("System 2 host worker failed (%s)", type(exc).__name__)
-            self._awake.wait(0.25)
-            self._awake.clear()
+            awake.wait(0.25)
 
     def _schedule(self):
         while not self._stopping.is_set():
@@ -488,9 +496,12 @@ class System2Host:
             self._stopping.set()
             self._store.stop()
             self._awake.set()
+            self._proposal_awake.set()
             self.engine.close()
             if self._worker is not None:
                 self._worker.join(timeout=2.0)
+            if self._proposal_worker is not None:
+                self._proposal_worker.join(timeout=2.0)
             if self._maintenance is not None:
                 self._maintenance.join(timeout=2.0)
 
@@ -1242,16 +1253,21 @@ class System2Host:
             self._finish(admission, reply, failure, context, as_of, real_review=review)
 
     def pump(self) -> bool:
-        """Run one admitted turn. Qt uses start() and consumes the durable UI outbox."""
-        if self._stopping.is_set() or not self._pump_lock.acquire(blocking=False):
+        """Run one admission synchronously, with preference for proposal buttons."""
+        return self._pump_lane(proposal_buttons=True) or self._pump_lane(proposal_buttons=False)
+
+    def _pump_lane(self, *, proposal_buttons):
+        lock = self._proposal_pump_lock if proposal_buttons else self._model_pump_lock
+        if self._stopping.is_set() or not lock.acquire(blocking=False):
             return False
         try:
             now = self.clock.wall_now()
-            for interrupted in self._store.interrupted():
+            for interrupted in self._store.interrupted(proposal_buttons=proposal_buttons):
                 self._finish(interrupted, EngineReply(""), interrupted.state, {}, now)
-            background = self._background(now)
+            background = None if proposal_buttons else self._background(now)
             admission = self._store.claim(
-                now, background=background, ack_wakes=self.scheduler.ack_wakes if background else None,
+                now, proposal_buttons=proposal_buttons, background=background,
+                ack_wakes=self.scheduler.ack_wakes if background else None,
                 claim_wakes=self._claim_wake_events if background and hasattr(self.scheduler, "claim_wakes") else None,
             )
             if admission is None:
@@ -1271,4 +1287,4 @@ class System2Host:
                 self._finish(admission, EngineReply(""), "interrupted", {}, as_of)
             return True
         finally:
-            self._pump_lock.release()
+            lock.release()

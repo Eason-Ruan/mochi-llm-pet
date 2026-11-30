@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from math import ceil
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 import json
 from threading import Event
@@ -10,10 +11,13 @@ from threading import Event
 import pytest
 
 from deskpet import i18n
+from deskpet.c_ui.desktop_system2 import DesktopSystem2
+from deskpet.settings import HabitBehavior
 from deskpet.system2.host import System2Host
 from deskpet.system2.protocol import EngineReply
 from deskpet.system2.tool_schema import validate_tool_args
 from deskpet.system2.tools import System2ToolExecutor
+from deskpet.work_sessions.models import PhaseCommand
 from tests.test_system2_tools import LocalBusiness
 
 
@@ -84,15 +88,16 @@ def test_proposal_button_queued_during_pump_uses_time_of_execution(runtime, monk
         "display_text": "现在开始专注？",
     }, "offer", origin="agent", snapshot=snapshot).view
     host = create(lambda *_: pytest.fail("A proposal button does not use the model"))
+    claim = host._store.claim
 
-    def queue_rejection_before_claim(at):
+    def queue_rejection_before_claim(at, **kwargs):
         assert at == business.clock.wall_now()
         business.clock.advance(0.01)
         host.resolve_proposal(proposal["id"], "reject", version=proposal["version"], event_id="reject-new")
-        return None
+        return claim(at, **kwargs)
 
     try:
-        monkeypatch.setattr(host, "_background", queue_rejection_before_claim)
+        monkeypatch.setattr(host._store, "claim", queue_rejection_before_claim)
         assert host.pump()
         assert not host.pending_proposals()
         rejection, = host.ui_events()
@@ -101,6 +106,237 @@ def test_proposal_button_queued_during_pump_uses_time_of_execution(runtime, monk
         assert rejection.payload["text"] == "已拒绝建议。"
         assert rejection.payload["parts"] == [{"source": "program", "text": "已拒绝建议。"}]
         assert not business.phases.list_phases()
+    finally:
+        host.close()
+
+
+@pytest.mark.parametrize(("answer", "amendments", "duration"), [
+    ("accept", None, 1500),
+    ("reject", None, None),
+    ("cancel", None, None),
+    ("accept", {"planned_duration_s": 2400}, 2400),
+], ids=["accept", "reject", "cancel", "edit-and-accept"])
+def test_desktop_proposal_commits_while_background_model_is_blocked(runtime, monkeypatch, answer, amendments, duration):
+    business, create = runtime
+    business.auto_adjust()
+    business.clock.advance(120)
+    business.scheduler.poll()
+    snapshot = business.publish(71)
+    proposal = business.command("proposal.offer", {
+        "function": "phase.start", "args": {"planned_duration_s": 1500},
+        "display_text": "现在开始专注？",
+    }, "offer", origin="agent", snapshot=snapshot).view
+    entered, release, committed = Event(), Event(), Event()
+
+    def model(request, _payload, _call):
+        assert request.source == "background"
+        entered.set()
+        assert release.wait(10)
+        return EngineReply('{"action":"quiet","reason_code":"busy"}')
+
+    host = create(model)
+    desktop = SimpleNamespace(host=host)
+    finish = host._store.finish
+
+    def notify_on_commit(admission, *args, **kwargs):
+        finish(admission, *args, **kwargs)
+        if admission.event["trigger_ids"] == ["proposal-click"]:
+            committed.set()
+
+    monkeypatch.setattr(host._store, "finish", notify_on_commit)
+    host.start()
+    try:
+        assert entered.wait(3)
+        click = {"origin": "user", "proposal_id": proposal["id"], "expected_version": proposal["version"],
+                 "answer": answer, "event_id": "proposal-click", "amendments": amendments}
+        DesktopSystem2.resolve(desktop, click)
+        assert committed.wait(3)
+        assert not host.pending_proposals()
+        receipt, = host.ui_events()
+        assert receipt.reply_to_message_id == "proposal-click"
+        assert receipt.payload["status"] == "applied"
+        assert [phase.planned_duration_s for phase in business.phases.list_phases()] == (
+            [] if duration is None else [duration]
+        )
+        assert [request.source for request in host.engine.turns] == ["background"]
+    finally:
+        release.set()
+        host.close()
+
+
+def test_proposal_worker_recovers_a_committed_click_after_restart(runtime, monkeypatch):
+    business, create = runtime
+    business.auto_adjust()
+    snapshot = business.publish(71)
+    proposal = business.command("proposal.offer", {
+        "function": "phase.start", "args": {"planned_duration_s": 1500},
+        "display_text": "现在开始专注？",
+    }, "offer", origin="agent", snapshot=snapshot).view
+
+    def unexpected_model(*_):
+        pytest.fail("A proposal click or its recovery must bypass the model")
+
+    def lose_process(*_):
+        raise ProcessLost
+
+    queued = create(unexpected_model)
+    click = (proposal["id"], "accept")
+    event = {"version": proposal["version"], "event_id": "queued-click"}
+    admission = queued.resolve_proposal(*click, **event)
+    queued.close()
+
+    interrupted = create(unexpected_model)
+    monkeypatch.setattr(interrupted._store, "save_call_result", lose_process)
+    with pytest.raises(ProcessLost):
+        interrupted.pump()
+    assert not interrupted.ui_events()
+    phase, = business.phases.list_phases()
+
+    recovered = create(unexpected_model)
+    try:
+        assert recovered.resolve_proposal(*click, **event) == admission
+        assert not recovered.pump()
+        assert not recovered.pump()
+        receipt, = recovered.ui_events()
+        assert receipt.reply_to_message_id == "queued-click"
+        assert receipt.payload["status"] == "applied"
+        assert business.phases.list_phases() == [phase]
+    finally:
+        recovered.close()
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["before-registration", "before-commit"])
+def test_proposal_acceptance_fences_only_older_conflicting_chat_actions(runtime, monkeypatch, registered):
+    business, create = runtime
+    business.auto_adjust()
+    snapshot = business.publish(71)
+    proposal = business.command("proposal.offer", {
+        "function": "phase.start", "args": {"planned_duration_s": 900}, "display_text": "现在开始专注？",
+    }, "offer", origin="agent", snapshot=snapshot).view
+    entered, release = Event(), Event()
+    starts = {}
+
+    def wait_for_click():
+        entered.set()
+        assert release.wait(10)
+
+    def model(_request, data, call):
+        message = data["user_intent"]["message_id"]
+        if message == "older-chat" and not registered:
+            wait_for_click()
+        starts[message] = call("phase_start", "start", {"planned_duration_s": 1200})
+        if message == "older-chat":
+            assert call("item_create", "keep", {"type": "issue", "title": "整理资料"})["outcome"] == "committed"
+        return ""
+
+    host = create(model)
+    host.gateway.after_local_commit = host.fence_local
+    execute = host.gateway.execute
+
+    def hold_admitted_start(function, args, authority):
+        if function == "phase.start" and authority.trigger_id == "older-chat":
+            wait_for_click()
+        return execute(function, args, authority)
+
+    if registered:
+        monkeypatch.setattr(host.gateway, "execute", hold_admitted_start)
+    click = (proposal["id"], "accept")
+    try:
+        host.submit_user("开始 20 分钟专注，并记下整理资料", event_id="older-chat")
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            old_turn = worker.submit(host.pump)
+            try:
+                assert entered.wait(3)
+                host.resolve_proposal(*click, version=proposal["version"], event_id="accept-click")
+                host.submit_user("开始新的 20 分钟专注", event_id="newer-chat")
+                assert host.pump()
+                phase, = business.phases.list_phases()
+                assert phase.source == "proposal"
+                end = host.gateway.execute_local_phase(PhaseCommand(
+                    command_id="end-proposal-phase", phase_id=phase.id, kind="end", expected_version=phase.version,
+                ))
+                assert end.status == "applied"
+                host.resolve_proposal(*click, version=proposal["version"], event_id="repeat-click")
+                assert host.pump()
+            finally:
+                release.set()
+            assert old_turn.result(timeout=3)
+        assert starts["older-chat"]["error_code"] == "SUPERSEDED"
+        assert [task.draft.content for task in business.tasks.list_tasks()] == ["整理资料"]
+        assert business.phases.current_phase() is None
+        assert host.pump()
+        assert starts["newer-chat"]["outcome"] == "committed"
+        assert [phase.source for phase in business.phases.list_phases()] == ["proposal", "chat"]
+    finally:
+        host.close()
+
+
+@pytest.mark.parametrize("update_source", ["proposal", "preferences"])
+def test_default_settings_update_fences_older_chat_after_context_refresh(runtime, update_source):
+    business, create = runtime
+    habit = business.settings.save_habit(
+        title="深度工作", behavior=HabitBehavior(focus_s=1200), expected_version=0,
+    )
+    new_defaults = {"default_focus_s": 1800}
+    if update_source == "proposal":
+        proposal = business.command("proposal.offer", {
+            "function": "settings.update", "args": {"scope": "default", "patch": new_defaults},
+            "display_text": "把默认专注改为 30 分钟？",
+        }, "settings-offer").view
+    entered, release = Event(), Event()
+    results = {}
+
+    def model(_request, data, call):
+        if data["user_intent"]["message_id"] == "older-chat":
+            old_args = {"scope": "default", "patch": {"default_focus_s": 1500}}
+            version = data["context"]["enabled_settings"]["version"]
+            first = call("settings_update", "stale", {**old_args, "expected_version": version + 1})
+            assert first["error_code"] == "STALE_TASK"
+            entered.set()
+            assert release.wait(10)
+            refreshed = call("context_read", "refresh", {})["view"]
+            assert refreshed["enabled_settings"]["default_focus_s"] == 1800
+            results["older-chat"] = call("settings_update", "retry", old_args)
+            results["habit"] = call("settings_update", "habit", {
+                "scope": "habit", "id": habit.id, "patch": {"behavior": {"focus_s": 2100}},
+            })
+        else:
+            results["newer-chat"] = call("settings_update", "new", {
+                "scope": "default", "patch": {"default_focus_s": 2400},
+            })
+        return ""
+
+    host = create(model)
+    host.gateway.after_local_commit = host.fence_local
+    try:
+        host.submit_user("默认专注设为 25 分钟，并调整深度工作习惯", event_id="older-chat",
+                         selected_ref={"kind": "habit", "id": habit.id})
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            old_turn = worker.submit(host.pump)
+            try:
+                assert entered.wait(3)
+                if update_source == "proposal":
+                    host.resolve_proposal(proposal["id"], "accept", version=proposal["version"], event_id="settings-click")
+                else:
+                    result = DesktopSystem2.apply_preferences(SimpleNamespace(gateway=host.gateway), {
+                        "event_id": "settings-click", "expected_version": business.settings.read().version,
+                        "changes": new_defaults,
+                    })
+                    assert result.status == "applied"
+                host.submit_user("默认专注设为 40 分钟", event_id="newer-chat")
+                if update_source == "proposal":
+                    assert host.pump()
+                assert business.settings.read().default_focus_s == 1800
+            finally:
+                release.set()
+            assert old_turn.result(timeout=3)
+        assert results["older-chat"].get("error_code") == "SUPERSEDED"
+        assert results["habit"]["status"] == "applied"
+        assert business.settings.get_habit(habit.id).behavior.focus_s == 2100
+        assert business.settings.read().default_focus_s == 1800
+        assert host.pump()
+        assert results["newer-chat"]["status"] == "applied"
+        assert business.settings.read().default_focus_s == 2400
     finally:
         host.close()
 
@@ -404,8 +640,6 @@ def test_offer_amended_via_chat_and_late_button_return_one_phase(runtime):
 
 
 def test_settings_scopes_are_bound_to_default_habit_and_current_phase(runtime):
-    from deskpet.settings import HabitBehavior
-
     business, create = runtime
     habit = business.settings.save_habit(
         title="深度工作", behavior=HabitBehavior(focus_s=1200), expected_version=0,

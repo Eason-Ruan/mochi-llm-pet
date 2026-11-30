@@ -246,26 +246,20 @@ class AdmissionStore:
         with self.write() if db is None else nullcontext(db) as db:
             if not self._owned(db):
                 return
-            # A newer, committed button action wins for the same operation.
-            # Leave the model free to answer and take unrelated actions.
-            db.execute("""
-                INSERT OR IGNORE INTO s2_revoked_actions
-                SELECT admission_id, ?, ? FROM s2_admissions
-                WHERE user_scope = ? AND source = 'user' AND state IN ('queued', 'running')
-                    AND json_type(user_intent, '$.utterance') = 'text'
-            """, (fence, event_id, self.scope))
+            _revoke_pending_chat_action(db, self.scope, fence, event_id)
 
-    def _queue_head(self, db):
+    def _queue_head(self, db, proposal_buttons):
         return db.execute("""
             SELECT * FROM s2_admissions WHERE user_scope = ? AND state = 'queued'
+            AND (? IS NULL OR (json_type(user_intent, '$.proposal_button') IS 'object') = ?)
             ORDER BY source = 'user' DESC, sequence LIMIT 1
-        """, (self.scope,)).fetchone()
+        """, (self.scope, proposal_buttons, proposal_buttons)).fetchone()
 
-    def claim(self, at, *, background=None, ack_wakes=None, claim_wakes=None):
+    def claim(self, at, *, proposal_buttons=None, background=None, ack_wakes=None, claim_wakes=None):
         with self.write() as db:
             if not self._owned(db):
                 return None
-            row = self._queue_head(db)
+            row = self._queue_head(db, proposal_buttons)
             if row is None and background is not None:
                 if claim_wakes is not None:
                     background = claim_wakes(background[0]["trigger_ids"], at, db)
@@ -278,7 +272,7 @@ class AdmissionStore:
                     self._insert(db, identity, "background", event, None, at, expires, fingerprint)
                 if claim_wakes is None:
                     ack_wakes(event["trigger_ids"], db=db)
-                row = self._queue_head(db)
+                row = self._queue_head(db, proposal_buttons)
             if row is None:
                 return None
             admission_id = row["admission_id"]
@@ -305,16 +299,17 @@ class AdmissionStore:
             row = db.execute("SELECT * FROM s2_admissions WHERE admission_id = ?", (admission_id,)).fetchone()
             return Admission.from_row(row) if row else None
 
-    def interrupted(self):
+    def interrupted(self, *, proposal_buttons=None):
         with self.connect() as db:
             if not self._owned(db):
                 return ()
             return tuple(Admission.from_row(row) for row in db.execute("""
                 SELECT * FROM s2_admissions AS a WHERE a.user_scope = ?
                 AND a.state IN ('interrupted', 'superseded')
+                AND (? IS NULL OR (json_type(a.user_intent, '$.proposal_button') IS 'object') = ?)
                 AND NOT EXISTS (SELECT 1 FROM s2_decisions AS d WHERE d.decision_id = a.admission_id)
                 ORDER BY a.sequence
-            """, (self.scope,)))
+            """, (self.scope, proposal_buttons, proposal_buttons)))
 
     def register_call(self, admission, step_id, native_call_id, function, args, now, *, validation_error=None,
                       attempt_target=None):
@@ -539,9 +534,44 @@ def _action_fence(function, subject_ref):
     return f"{function}:{subject_ref}" if subject_ref is not None else function
 
 
+def action_fence_target(function, args):
+    if function == "settings.update" and args.get("scope") == "default":
+        return "settings:default"
+    return next((ref_id(args[key]) for key in ("id", "item_id", "occurrence_id") if key in args), None)
+
+
 def _call_fence(function, args):
-    target = next((ref_id(args[key]) for key in ("id", "item_id", "occurrence_id") if key in args), None)
-    return _action_fence(function, target)
+    return _action_fence(function, action_fence_target(function, args))
+
+
+def _revoke_pending_chat_action(db, scope, fence, event_id, *, before_sequence=None):
+    db.execute("""
+        INSERT OR IGNORE INTO s2_revoked_actions
+        SELECT admission_id, ?, ? FROM s2_admissions
+        WHERE user_scope = ? AND source = 'user' AND state IN ('queued', 'running')
+            AND json_type(user_intent, '$.utterance') = 'text'
+            AND (? IS NULL OR sequence < ?)
+    """, (fence, event_id, scope, before_sequence, before_sequence))
+
+
+def fence_proposal_button(db, function, args, authority):
+    """Order an applied proposal action against older chat in the same transaction."""
+    if authority.step_id != f"ui:{authority.trigger_id}":
+        return
+    fence = _call_fence(function, args)
+    if fence == function and function != "phase.start":
+        return
+    # The durable admission distinguishes a widget click from a model's proposal.resolve call.
+    click = db.execute("""
+        SELECT sequence FROM s2_admissions
+        WHERE admission_id = ? AND user_scope = ? AND source = 'user' AND state = 'running'
+            AND intent_generation = ? AND json_extract(user_intent, '$.proposal_button.id') = ?
+            AND json_extract(user_intent, '$.proposal_button.answer') = 'accept'
+    """, (authority.admission_id, authority.user_scope, authority.intent_generation,
+          authority.proposal_id)).fetchone()
+    if click is not None:
+        _revoke_pending_chat_action(db, authority.user_scope, fence, authority.trigger_id,
+                                    before_sequence=click[0])
 
 
 def _scope_review_origin(event):
