@@ -47,6 +47,7 @@ def test_focus_wakes_can_suggest_starting_when_no_phase_exists(kind, reason):
     assert selection.version == SPLIT_PROMPT_VERSION
     assert "focus_adjustment" in selection.section_names
     assert "focus_entertainment" not in selection.section_names
+    assert "focus_recheck" not in selection.section_names
     assert _ACTIONABLE_PET_CARD in selection.text
     assert selection.activity_15m
     assert not selection.focus_evidence_2m
@@ -86,7 +87,39 @@ def test_phase_elapsed_without_successor_loads_actionable_focus_suggestion():
         "phase_elapsed": {"phase_id": predecessor["id"], "phase_version": predecessor["version"]},
     })
     assert "focus_adjustment" in selection.section_names
+    assert "focus_recheck" not in selection.section_names
     assert _ACTIONABLE_PET_CARD in selection.text
+
+
+@pytest.mark.parametrize("event", [
+    {"wakes": [{"kind": "recheck", "reason": "focus_suggestion"}]},
+    {"wakes": [{"kind": "tick", "reason": "tick"}, {"kind": "recheck", "reason": "focus_suggestion"}]},
+    {"wakes": [{"kind": "observation_ready", "reason": "focus_suggestion"}]},
+    {"kinds": ["recheck", "tick"], "trigger_reasons": ["focus_suggestion", "tick"]},
+])
+def test_focus_recheck_loads_priority_and_recent_work_evidence(event):
+    phase = {"id": "f1", "version": 2, "kind": "focus", "state": "elapsed"}
+    context = _context(phase=phase)
+    grants = semantic_background_grants(context)
+    selection = select_prompt("background", event, context, grants, semantic_background=True)
+    assert selection.version == SPLIT_PROMPT_VERSION
+    assert {"focus_recheck", "focus_adjustment", "recheck", "presentation"} <= set(selection.section_names)
+    assert selection.activity_15m and not selection.focus_evidence_2m
+    for state in ("running", "paused"):
+        active = _context(phase={**phase, "state": state})
+        assert "focus_recheck" not in select_prompt(
+            "background", event, active, semantic_background_grants(active), semantic_background=True,
+        ).section_names
+    for prompt in (selection.text, SYSTEM_PROMPT):
+        assert "即使与 tick 合并，也优先于按「没有新变化」静默" in prompt
+        assert "activity_kind=work、state=available" in prompt
+        assert "省略 previous_phase_id 与 expected_previous_version" in prompt
+        assert "过期的休息卡、旧卡无回应、关闭卡片或旧的 awaiting_response" in prompt
+        assert _ACTIONABLE_PET_CARD in prompt
+    grants.pop("proposal.offer")
+    assert "focus_recheck" not in select_prompt(
+        "background", event, context, grants, semantic_background=True,
+    ).section_names
 
 
 def test_multi_reason_union_is_ordered_and_deduplicated_when_successor_started():

@@ -12,6 +12,9 @@ import pytest
 
 from deskpet import i18n
 from deskpet.c_ui.desktop_system2 import DesktopSystem2
+from deskpet.observation_v2.activity import ActivityRecorder, ActivitySample
+from deskpet.observation_v2.state import Observation
+from deskpet.observation_v2.vision import MultimodalScreenObservation
 from deskpet.settings import HabitBehavior
 from deskpet.system2.dsh_projection import project_input
 from deskpet.system2.host import System2Host
@@ -159,6 +162,123 @@ def test_expired_painted_offer_is_historical_in_the_model_input(runtime, monkeyp
         assert expired == pending | {"proposal_lifecycle": "expired", "passive_entry": "none"}
         assert expired["response"] == "none" and expired["exposure"] == "painted"
         assert expired["surfaces"] == [{"channel": "pet_card", "exposure": "painted", "active": True}]
+    finally:
+        host.close()
+
+
+def test_sustained_work_recheck_after_an_expired_break_can_offer_a_new_focus(runtime, monkeypatch):
+    monkeypatch.setenv("MOCHI_SYSTEM2_SPLIT_PROMPT", "1")
+    business, create = runtime
+    business.auto_adjust()
+    store = business.observations
+    recorder = ActivityRecorder(store, poll_interval_s=10, on_sample_write=lambda sample, activity, _boundary, _changed:
+                                store._record_live_sample(sample.observed_at, sample.monotonic_s,
+                                                          sample=sample, activity=activity))
+
+    def observe_work(seconds, state="working"):
+        business.clock.advance(seconds)
+        at, monotonic = business.clock.wall_now(), business.clock.monotonic_now()
+        recorder.observe(ActivitySample(at, monotonic, app_name="Visual Studio Code", window_id=1,
+                                        screen_locked=False))
+        if monotonic % 30 == 0:
+            capture_id = f"work-{monotonic}"
+            store.save_screen(MultimodalScreenObservation(
+                capture_id, recorder.current_activity.activity_id, at, "ready", "fixture", "ide",
+                activity_kind="work", scene_elements=("code editor",),
+            ), processed_at=at)
+            store.save_observation(Observation("work", state, None, ("screen_context",), at, None, int(monotonic) + 1,
+                                               visual_capture_id=capture_id), published_at=at, monotonic_s=monotonic)
+
+    business.tools.execute_local("phase.start", {"planned_duration_s": 14 * 60}, event_id="focus-before-break")
+    observe_work(0)
+    for _ in range(84):
+        observe_work(10)
+    elapsed = business.phases.current_phase()
+    assert elapsed.state == "elapsed"
+    prior = business.command("proposal.offer", {
+        "function": "phase.start",
+        "args": {"kind": "short_break", "planned_duration_s": 300,
+                 "previous_phase_id": elapsed.id, "expected_previous_version": elapsed.version},
+        "display_text": "休息五分钟？",
+        "presentation": {"level": "actionable", "channel": "pet_card", "sound": False},
+    }, "short-break", origin="agent", versions={f"phase:{elapsed.id}": elapsed.version})
+    assert business.tools.permit_presentation(prior.delivery_id)
+    assert business.tools.ack_presentation(prior.delivery_id, displayed=True)
+
+    turns, offers = [], []
+
+    def model(request, data, call):
+        reasons = set(data["event"]["trigger_reasons"])
+        _, wire = project_input(data, share=True, origin=request.source, selection=request.prompt_selection)
+        turns.append(wire)
+        if reasons == {"tick"}:
+            return '{"action":"quiet","reason_code":"awaiting_response"}'
+        offers.append(call("proposal.offer", "fresh-focus", {
+            "function": "phase.start",
+            "args": {"kind": "focus", "planned_duration_s": 900}, "subject_refs": [],
+            "display_text": "要开启新一轮专注吗？",
+            "presentation": {"level": "actionable", "channel": "pet_card", "sound": False},
+        }))
+        return ""
+
+    host = create(model)
+    try:
+        monkeypatch.setattr(host, "_trusted_projection", True)
+        host.display_capabilities = {"pet_card": True}
+        business.scheduler.poll()
+        assert host.pump()
+        first, = turns
+        assert [offer["id"] for offer in first["context"]["pending_proposals"]] == [prior.view["id"]]
+        business.scheduler.schedule_recheck(purpose="focus_suggestion",
+                                            run_at=business.clock.wall_now() + timedelta(minutes=6))
+        for _ in range(35):
+            observe_work(10)
+        observe_work(10, state="available")
+        business.scheduler.poll()
+        assert host.pump()
+
+        _, turn = turns
+        assert set(turn["event"]["trigger_reasons"]) == {"tick", "focus_suggestion"}
+        assert "focus_recheck" in host.engine.turns[-1].prompt_selection.section_names
+        context = turn["context"]
+        assert context["display_capabilities"]["pet_card"] is True
+        assert context["current_phase"]["state"] == "elapsed"
+        assert context["current_phase"]["id"] == elapsed.id
+        assert context["recent_decisions"][0]["reason_code"] == "awaiting_response"
+        assert context["pending_proposals"] == []
+        expired, = context["recent_contacts"]
+        assert expired["subject_ref"] == prior.view["id"]
+        assert expired["proposal_lifecycle"] == "expired" and expired["response"] == "none"
+        assert expired["proposal_phase_kind"] == "short_break"
+        assert (expired["proposal_phase_ref"], expired["proposal_phase_version"]) == (
+            f"phase:{elapsed.id}", elapsed.version,
+        )
+        assert context["last_observed_activity"]["relation"] == "current"
+        assert context["last_observed_activity"]["scene_elements"] == ["code editor"]
+        observed = context["interruptibility"]["current"]
+        assert (observed["activity_kind"], observed["state"]) == ("work", "available")
+        assert context["activity_windows"]["last_15m"]["seconds"]["work"] >= 14 * 60
+        assert "phase.start" in turn["grants"]["proposal.offer"]["functions"]
+
+        offer, = offers
+        assert offer["outcome"] == "pending_display", offer
+        delivery, = business.tools.pending_presentations()
+        assert delivery["delivery_id"] == offer["delivery_id"]
+        assert (delivery["channel"], delivery["interruption_level"], delivery["request_sound"]) == (
+            "pet_card", "actionable", 0,
+        )
+        assert business.tools.permit_presentation(offer["delivery_id"])
+        assert business.tools.ack_presentation(offer["delivery_id"], displayed=True)
+        proposal, = host.pending_proposals()
+        assert proposal["args"] == {"kind": "focus", "planned_duration_s": 900}
+        assert business.phases.list_phases() == [elapsed]
+
+        host.resolve_proposal(proposal["id"], "accept", version=proposal["version"], event_id="accept-fresh-focus")
+        assert host.pump()
+        active = business.phases.current_phase()
+        assert active.id != elapsed.id
+        assert (active.state, active.kind, active.planned_duration_s) == ("running", "focus", 900)
+        assert business.phases.get_phase(elapsed.id) == elapsed
     finally:
         host.close()
 

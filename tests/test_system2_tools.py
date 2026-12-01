@@ -336,6 +336,7 @@ def test_semantic_proposal_works_without_observation_or_slot_and_records_paint(b
     refused, = business.scheduler.snapshot(business.clock.wall_now())["recent_contacts"]
     assert refused["response"] == "refused" and refused["primary_channel"] == "pet_card"
     assert refused["proposal_lifecycle"] == "rejected" and refused["passive_entry"] == "none"
+    assert refused["proposal_phase_kind"] == "focus"
     before_reply, = business.scheduler.snapshot(business.clock.wall_now() - timedelta(seconds=1))["recent_contacts"]
     assert before_reply == contact
     assert not gateway.dismiss_presentation(offer.delivery_id)

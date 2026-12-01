@@ -7,6 +7,7 @@ from . import proposals
 
 CONTACT_LIMIT = 8
 PROPOSAL_LIFECYCLES = {"pending", "expired", "superseded", "accepted", "rejected", "unknown"}
+PROPOSAL_PHASE_KINDS = {"focus", "short_break", "long_break"}
 _HORIZON = timedelta(hours=1)
 _PASSIVE = {"reminder": "reminder_menu", "proposal": "proposal_panel"}
 _EXPOSURE = {"none": 0, "unknown": 1, "painted": 2, "reported_delivered": 2}
@@ -228,6 +229,15 @@ def recent_contacts(db, user_scope, as_of):
                 version = delivery["proposal_version"]
                 contact["proposal_version"] = version
                 lifecycle = _proposal_lifecycle(proposal, version, as_of, row["response_at"])
+                if lifecycle not in {"unknown", "superseded"} and proposal.function == "phase.start":
+                    phase_kind = proposal.args.get("kind", "focus")
+                    if isinstance(phase_kind, str) and phase_kind in PROPOSAL_PHASE_KINDS:
+                        contact["proposal_phase_kind"] = phase_kind
+                        for ref, phase_version in proposal.expected_versions.items():
+                            if ref.startswith("phase:"):
+                                contact["proposal_phase_ref"] = ref
+                                contact["proposal_phase_version"] = phase_version
+                                break
             contact["proposal_lifecycle"] = lifecycle
             if lifecycle != "pending":
                 contact["passive_entry"] = "none"

@@ -13,7 +13,7 @@ from deskpet.observation_v2.documents import document_source_allowed, sanitize_d
 from deskpet.observation_v2.state import _KINDS, _REASONS
 from deskpet.observation_v2.vision import validated_scene_elements, validated_visible_changes
 
-from .contact_history import CONTACT_LIMIT, PROPOSAL_LIFECYCLES
+from .contact_history import CONTACT_LIMIT, PROPOSAL_LIFECYCLES, PROPOSAL_PHASE_KINDS
 from .timing_context import REMINDER_TIMES, VAGUE_DELAY
 
 _CONTEXT_FIELDS = {
@@ -295,6 +295,12 @@ def _contact(value: dict) -> dict:
         version = value.get("proposal_version")
         if type(version) is int and version > 0:
             result["proposal_version"] = version
+        if phase_kind := _enum(value.get("proposal_phase_kind"), PROPOSAL_PHASE_KINDS, None):
+            result["proposal_phase_kind"] = phase_kind
+            phase_ref, phase_version = value.get("proposal_phase_ref"), value.get("proposal_phase_version")
+            if (isinstance(phase_ref, str) and phase_ref.startswith("phase:") and phase_ref[6:]
+                    and type(phase_version) is int and phase_version > 0):
+                result.update(proposal_phase_ref=phase_ref, proposal_phase_version=phase_version)
     if type(value.get("sound_requested")) is bool:
         result["sound_requested"] = value["sound_requested"]
     if "surfaces" in value:
