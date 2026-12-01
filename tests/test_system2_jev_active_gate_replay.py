@@ -42,15 +42,17 @@ class _Advisor:
         return next(self.responses)
 
 
-@pytest.mark.parametrize(("middle_offsets", "last_offsets", "second_route"), [
-    ((5,), (35, 5), "jev_defer"),
-    ((35, 5), (5,), "local_defer"),
+@pytest.mark.parametrize(("first_defer_offsets", "second_defer_offsets", "defer_routes"), [
+    ((5,), (35, 5), ["jev_defer", "local_defer"]),
+    ((35, 5), (5,), ["local_defer", "jev_defer"]),
 ])
-def test_shared_cap_blocks_consecutive_unresolved_local_and_model_defers(
-        monkeypatch, middle_offsets, last_offsets, second_route):
+def test_shared_five_minute_cap_counts_local_and_model_defers(
+        monkeypatch, first_defer_offsets, second_defer_offsets, defer_routes):
+    unchanged_offsets = (35, 5)
+    offsets_by_tick = [unchanged_offsets, first_defer_offsets, second_defer_offsets] + [unchanged_offsets] * 4
     timeline = [_case(f"repeat-{tick}", "repeat", tick, MAY_DEFER, "Repeated report",
                       [(tick * 60 - gap, "work", REPORT) for gap in offsets])
-                for tick, offsets in enumerate(((35, 5), middle_offsets, last_offsets))]
+                for tick, offsets in enumerate(offsets_by_tick)]
     advisor = _Advisor([_decision("wake_system2"), _decision()])
     sends = []
 
@@ -60,17 +62,17 @@ def test_shared_cap_blocks_consecutive_unresolved_local_and_model_defers(
 
     monkeypatch.setattr(replay, "run_system2", send)
     rows = replay.replay_timeline("test", timeline, "gated", SETTINGS_PATH, settings=JEV_SETTINGS, advisor=advisor)
-    first, middle, last = rows
+    first, middle, *_, last = rows
 
-    assert sends == [0, 2]
-    assert [row["route"] for row in rows] == ["send", second_route, "send"]
+    assert sends == [0, 6]
+    assert [row["route"] for row in rows] == ["send", *defer_routes, *(["local_defer"] * 3), "send"]
     assert middle["system2"]["requests"] == 0
     assert last["jev"]["host_reason"] == "defer_cap"
     assert first["last_real_review_at"] is None
     assert first["next_real_review_at"] is not None
     assert middle["last_real_review_at"] == first["next_real_review_at"] == middle["next_real_review_at"]
     assert last["next_real_review_at"] == last["last_real_review_at"] == middle["next_real_review_at"]
-    assert len(advisor.states) == (2 if second_route == "jev_defer" else 1)
+    assert len(advisor.states) == 2
 
 
 def test_model_failures_and_low_confidence_send_to_system2(monkeypatch):

@@ -47,7 +47,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton, QWidget
 
 from deskpet.c_ui.refine_window import RefinePet
-from deskpet.c_ui.thinking_window import ThinkingWindow
+from deskpet.c_ui.thinking_window import ThinkingWindow, _jev_text
 from deskpet.i18n import set_language
 
 set_language("en")
@@ -92,9 +92,22 @@ data = {
 }
 reads = []
 block = None
-def snapshot():
+def snapshot(*, review_at=None):
     reads.append(get_ident())
     result = deepcopy(data)
+    if review_at is not None:
+        seconds = (review_at - now).total_seconds()
+        result["review_observation"] = (
+            {"status": "fresh", "observed_at": at(-20), "state": "working", "activity_kind": "work",
+             "summary": "Editor in use", "state_reason": "sustained_activity"}
+            if -20 <= seconds else
+            {"status": "fresh", "observed_at": at(-24), "state": "available", "activity_kind": "work",
+             "summary": "Earlier editor work", "state_reason": "activity_transition"}
+            if -24 <= seconds else
+            {"status": "fresh", "observed_at": at(-31), "state": "unknown", "activity_kind": "unknown",
+             "summary": None, "state_reason": "insufficient_signals"}
+            if seconds == -30 else {"status": "no_data"}
+        )
     gate = block
     if gate is not None:
         entered, release = gate
@@ -127,6 +140,12 @@ assert len(reads) == 1 and reads[0] != get_ident() and panel.isVisible()
 assert "Mochi displayed the focus suggestion." in text("detail")
 assert text("wake-reasons") == "Focus follow-up · Scheduled follow-up"
 assert text("observation-value") == "11:52:11"
+assert text("observation-state") == "● Work / Using"
+set_language("zh")
+panel._render()
+assert text("observation-state") == "● 工作 / 使用中"
+set_language("en")
+panel._render()
 assert text("initial-observation") == "Initial observation 11:51:56"
 assert text("jev-value") == "Did not run"
 assert not panel.findChild(QPushButton, "thinking-return-live").isVisible()
@@ -148,18 +167,35 @@ assert "Awaiting display" in text("stage")
 press("previous")
 assert text("detail") == "The first read failed. A retry read the recent activity."
 assert text("observation-title") == "Observation in review"
+wait_for(lambda: text("observation-detail") == "Editor in use")
+assert text("observation-state") == "● Work / Using"
+set_language("zh")
+panel._render()
+assert text("observation-state") == "● 工作 / 使用中"
+set_language("en")
+panel._render()
 count = len(reads)
 data["observation"]["summary"] = "New activity arrived"
 wait_for(lambda: panel._live_snapshot["observation"]["summary"] == "New activity arrived")
 assert len(reads) > count
-assert "Work notes" in text("observation-detail")
+assert text("observation-detail") == "Editor in use"
 assert "New activity arrived" not in text("observation-detail")
 
 press("previous")
 assert "Tool unsuccessful" in text("stage")
+wait_for(lambda: text("observation-detail") == "Earlier editor work")
+assert text("observation-value") == "11:52:06"  # Earlier than the latest observation at 11:52:11.
+assert text("observation-state") == "● Work / Available"
+assert text("observation-reason") == "The activity had just changed."
+assert text("initial-observation") == "Initial observation 11:51:56"
 press("previous")
+wait_for(lambda: text("observation-detail") == "No scene description is available.")
+assert text("observation-state") == "● Unknown activity / Unknown state"
+assert text("observation-reason") == "There was insufficient evidence to determine the state."
 press("previous")
 assert "Follow-up scheduled" in text("stage")
+wait_for(lambda: text("observation-detail") == "No observation was recorded at the selected time.")
+assert text("observation-state") == ""
 assert "66% · 618 ms" in text("jev-value")
 assert "The host would wake (low confidence)." in text("jev-detail")
 assert "System 2 started as usual." in text("jev-detail")
@@ -217,6 +253,60 @@ press("next")
 assert "Model review finished" in text("stage")
 press("next")
 assert text("stage") == "Completed quietly"
+panel.close()
+
+# Active Jev may apply a defer. A stored result reconstructs the Jev steps and reveals
+# the skip only on the finished host decision.
+active = {
+    "id": "active", "source": "background", "reasons": ["tick"], "woke_at": at(-30),
+    "started_at": at(-30), "stage": "claimed",
+    "jev": {"mode": "active", "status": "evaluating", "started_at": at(-29)},
+}
+data["runs"] = [active]
+pet.buttons["thinking"].click()
+wait_for(lambda: "Jev evaluation started" in text("stage"))
+assert text("jev-value") == "Active · Evaluating"
+active["jev"].update(status="ok", completed_at=at(-27), model_choice="defer", host_choice="defer",
+                     host_reason="no_candidate", confidence=.92, latency_ms=607)
+panel._refresh()
+wait_for(lambda: "Jev evaluation finished" in text("stage"))
+assert text("jev-detail") == "Jev recommended deferring this periodic check."
+
+active.update(stage="finished", action="jev_defer", outcome="jev_deferred", reason_code="jev_defer", ended_at=at(-26))
+panel._refresh()
+wait_for(lambda: "Deferred by Jev" in text("stage"))
+assert text("detail") == "System 2 skipped this periodic check."
+assert text("jev-value") == "Active · Defer · 92% · 607 ms"
+assert text("jev-detail") == "There was no eligible candidate for this check."
+set_language("zh")
+panel._render()
+assert "Jev 延后" in text("stage")
+assert text("detail") == "System 2 跳过了本次例行巡检。"
+set_language("en")
+press("previous")
+press("previous")
+assert "Jev evaluation finished" in text("stage")
+assert text("jev-detail") == "Jev recommended deferring this periodic check."
+press("previous")
+assert "Jev evaluation started" in text("stage")
+assert text("jev-value") == "Active · Evaluating"
+assert "92%" not in text("jev-value")
+press("previous")
+assert "Wake claimed" in text("stage")
+assert text("jev-value") == "No record"
+
+legacy_shadow = deepcopy(active)
+legacy_shadow.update(action="quiet", outcome="quiet")
+legacy_shadow["jev"].pop("mode")
+assert _jev_text(legacy_shadow)[0] == "Shadow · Defer · 92% · 607 ms"
+assert "The host would defer" in _jev_text(legacy_shadow)[1]
+active.update(action="quiet", outcome="quiet", model_reviewed_at=at(-24), ended_at=at(-23))
+active["jev"].update(host_choice="wake_system2", host_reason="defer_cap")
+press("return-live")
+panel._refresh()
+wait_for(lambda: "Completed quietly" in text("stage"))
+assert text("jev-value") == "Active · Wake · 92% · 607 ms"
+assert text("jev-detail") == "The host required a System 2 check because the consecutive deferral limit was reached."
 panel.close()
 
 # A provider already running may finish after close, but it cannot block Qt or restore old data.

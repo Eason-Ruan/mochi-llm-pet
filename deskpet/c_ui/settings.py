@@ -21,6 +21,7 @@ from deskpet.model_setup import bailian_display_name
 from deskpet.observation_v2.routes import BAILIAN, BAILIAN_BASE_URL, BAILIAN_MODEL, OFFICIAL_BASE_URL, SYSTEM2, VISION
 from deskpet.perception.macos import screen_recording_access
 from deskpet.settings import Habit, HabitBehavior, Settings, SettingsConflict, SettingsStore
+from deskpet.system2.jev_api import effective_jev_mode
 
 from .model_setup import ModelSetupDialog, raw_screen_scope_notice
 from .refine_style import (
@@ -40,6 +41,18 @@ _ROLES = {
 _ROUTE_NAMES = {"openai": "OpenAI", "local_ollama": "Ollama"}
 _ROUTE_ENDPOINTS = {
     BAILIAN: BAILIAN_BASE_URL, "openai": OFFICIAL_BASE_URL, "local_ollama": "http://127.0.0.1:11434",
+}
+
+_JEV_MODES = {
+    "off": (("关闭", "Off"), ("关闭 Jev 后台评估。", "Turns off Jev background evaluation.")),
+    "shadow": (
+        ("影子评估", "Shadow evaluation"),
+        ("记录评估结果，后台判断照常运行。", "Records evaluations while background decisions run as usual."),
+    ),
+    "active": (
+        ("实际延期", "Active deferral"),
+        ("可将符合条件的后台判断推迟最多 5 分钟。", "Can defer eligible background decisions for up to 5 minutes."),
+    ),
 }
 
 _CHECKBOXES = (
@@ -149,6 +162,7 @@ class SettingsPanel(_Panel):
             checkbox.toggled.connect(lambda enabled, name=key: self._save(**{name: enabled}))
         self._build_language()
         self._build_focus()
+        self._build_jev()
         self._build_delivery()
         self._build_models()
         self._build_input()
@@ -358,9 +372,29 @@ class SettingsPanel(_Panel):
         section = self._section(tr("默认输入方式", "Default input method"))
         section.addWidget(_text(tr("打字 · 当前版本仅支持文字聊天", "Typing · Only text chat is supported in this version."), size=11, color=MUTED, wrap=True))
 
+    def _build_jev(self):
+        title = tr("Jev 后台判断", "Jev background decisions")
+        section = self._section(title)
+        self._jev_mode = MenuField()
+        self._jev_mode.setObjectName("settings-jev_mode")
+        self._jev_mode.setAccessibleName(title)
+        for mode, (labels, _) in _JEV_MODES.items():
+            self._jev_mode.addItem(tr(*labels), mode)
+        self._jev_mode.activated.connect(lambda index: self._save(jev_mode=self._jev_mode.itemData(index)))
+        section.addWidget(self._jev_mode)
+        self._jev_mode_note = _text(size=11, color=MUTED, wrap=True)
+        self._jev_mode_note.setObjectName("settings-jev_mode-status")
+        section.addWidget(self._jev_mode_note)
+
+    def _render_jev_mode(self):
+        mode = effective_jev_mode(self._settings.jev_mode)
+        self._jev_mode.setCurrentIndex(self._jev_mode.findData(mode))
+        self._jev_mode_note.setText(tr(*_JEV_MODES[mode][1]))
+
     def refresh(self):
         self._settings = self.store.read()
         self._render_language()
+        self._render_jev_mode()
         for key, widget in self._checkboxes.items():
             with QSignalBlocker(widget):
                 widget.setChecked(getattr(self._settings, key))
@@ -424,6 +458,7 @@ class SettingsPanel(_Panel):
             self._report(tr("保存设置失败。", "Could not save settings."))
             return
         self._report("")
+        self._render_jev_mode()
         self._render_document_permissions()
         self._render_notification_status()
         self.settings_changed.emit(self._settings)

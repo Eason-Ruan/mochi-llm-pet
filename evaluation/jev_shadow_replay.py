@@ -166,9 +166,12 @@ def cases() -> tuple[Case, ...]:
               [*sustained_work, (85, "work", REPORT_LATER), (115, "work", REPORT_LATER)], pending="phase.start"),
         _case("work-ambiguous-first-tick", "work-cap", 0, MAY_DEFER,
               "A first review can wait for stronger work evidence", [(-5, "work", UNCLEAR)]),
-        _case("work-ambiguous-cap", "work-cap", 1, NEEDS_SYSTEM2,
-              "Unresolved work persists, so a second consecutive deferral would exceed the cap",
-              [(-5, "work", UNCLEAR), (55, "work", UNCLEAR)]),
+        *(_case(f"work-ambiguous-minute-{tick}", "work-cap", tick, MAY_DEFER,
+                "Unresolved work can wait within the five-minute cap",
+                [(tick * 60 - offset, "work", UNCLEAR) for offset in ((35, 5) if tick % 2 else (5,))])
+          for tick in range(1, 5)),
+        _case("work-ambiguous-cap", "work-cap", 5, NEEDS_SYSTEM2,
+              "Unresolved work has reached the five-minute deferral cap", [(265, "work", UNCLEAR), (295, "work", UNCLEAR)]),
         _case("work-independent-scenes", "work-independent", 0, MAY_DEFER,
               "Two work captures describe unrelated goals", [(-35, "work", CODE), (-5, "work", MAIL)]),
         _case("focus-first-bilibili-frame", "focus-bilibili", 0, MAY_DEFER,
@@ -383,7 +386,7 @@ def _jev_result(result, host_choice, host_reason, mode):
 
 def replay(selected, mode, *, system2_settings=None, progress=None):
     from deskpet.system2.jev_projection import project_jev_snapshot
-    from deskpet.system2.jev_shadow import adjudicate_jev, is_pure_tick, jev_cap_key, jev_cap_reached
+    from deskpet.system2.jev_shadow import adjudicate_jev, is_pure_tick, jev_cap_reached, jev_defer_record
 
     settings, advisor = _advisor(mode)
     rows = []
@@ -416,8 +419,7 @@ def replay(selected, mode, *, system2_settings=None, progress=None):
             result, host_choice, host_reason = adjudicate_jev(settings, advisor, snapshot, cap_reached=reached_cap,
                                                              send_permitted=lambda: True)
             jev = _jev_result(result, host_choice, host_reason, mode)
-            previous = dict(tick_at=now.isoformat(), cap_key=jev_cap_key(snapshot), host_choice=host_choice,
-                            host_reason=host_reason)
+        previous = jev_defer_record(snapshot, previous, as_of=now) if jev["could_defer"] else None
         system2 = run_system2(case, system2_settings)
         fixture_review = snapshot.review
         if system2["status"] in {"ok", "not_requested"}:
@@ -427,9 +429,7 @@ def replay(selected, mode, *, system2_settings=None, progress=None):
         if local_reason == "unchanged_snapshot" and jev_cap_reached(snapshot, previous_local, as_of=now):
             local_reason = "defer_cap"
         local_defer = local_reason in {"no_candidate", "pending_offer", "unchanged_snapshot"}
-        previous_local = None
-        if local_defer:
-            previous_local = dict(tick_at=now.isoformat(), cap_key=jev_cap_key(snapshot), host_choice="defer")
+        previous_local = jev_defer_record(snapshot, previous_local, as_of=now) if local_defer else None
         row = dict(case=case.id, scenario=case.scenario, tick=case.tick, expected=case.expected,
                    annotation=case.annotation, jev=jev, system2=system2, local_baseline_could_defer=local_defer,
                    local_baseline_reason=local_reason,

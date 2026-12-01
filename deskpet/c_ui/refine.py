@@ -259,10 +259,10 @@ class RefineSession(RefineDeliveryMixin):
         self.presentation.power_event(action["kind"])
         self.window.action.emit(action)
 
-    def _thinking_snapshot(self):
+    def _thinking_snapshot(self, *, review_at=None):
         if self._system2 is None:
             return {"runs": [], "observation": {"status": "unavailable"}}
-        return self._system2.thinking.snapshot()
+        return self._system2.thinking.snapshot(review_at=review_at)
 
     def _queue_chat_message(self, message_id, text, *, proposal=None, supersedes_message_id=None):
         context = {"selected_ref": self._chat_selected_ref}

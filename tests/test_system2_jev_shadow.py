@@ -62,8 +62,8 @@ def _records(host, count=1):
     pytest.fail("Jev shadow record did not complete")
 
 
-def _tick(business, *, advance=60, revision=None, state="working"):
-    business.clock.advance(advance)
+def _tick(business, *, revision=None, state="working"):
+    business.clock.advance(30)
     if revision is not None:
         with business.observations.connection:
             business.observations._record_live_sample(business.clock.wall_now(), business.clock.monotonic_now())
@@ -134,7 +134,7 @@ def test_mixed_tick_and_actionable_wake_only_run_real_system2(runtime, kind, rea
     business, create = runtime
     client = FakeJev()
     host = create(client)
-    business.clock.advance(60)
+    business.clock.advance(30)
     now = business.clock.wall_now()
     with business.scheduler._transaction() as db:
         business.scheduler._enqueue(db, event_id="actionable", kind=kind, at=now, reason=reason)
@@ -151,7 +151,7 @@ def test_priority_edge_before_next_tick_bypasses_shadow_read_only(runtime, bound
     business, create = runtime
     client = FakeJev()
     host = create(client)
-    deadline = business.clock.wall_now() + timedelta(seconds=119)
+    deadline = business.clock.wall_now() + timedelta(seconds=59 if boundary == "timed_recheck" else 119)
     if boundary == "hard_reminder":
         result = business.tasks.apply(TaskCommand(
             command_id="register-hard", kind="create_registered", task_id="redacted-task",
@@ -175,7 +175,7 @@ def test_priority_edge_before_next_tick_bypasses_shadow_read_only(runtime, bound
     event, = _background_turns(host)
     assert event["trigger_reasons"] == ["tick"]
     if boundary == "timed_recheck":
-        business.clock.advance(59)
+        business.clock.advance(29)
         wake, = business.scheduler.pending_wakes()
         assert wake.event_id == "later"
 
@@ -210,6 +210,32 @@ def test_slow_shadow_does_not_delay_chat_business_writes_or_later_tick(runtime):
     record, = _records(host)
     assert record["status"] == "discarded"
     assert record["model_choice"] == "defer" and record["host_choice"] == "wake_system2"
+
+
+def test_superseded_defer_loses_its_chain_start_when_saved(runtime, monkeypatch):
+    business, create = runtime
+    host = create(FakeJev())
+    saving, release = Event(), Event()
+    save = host._jev._save
+
+    def delay_save(record):
+        saving.set()
+        assert release.wait(4)
+        save(record)
+
+    monkeypatch.setattr(host._jev, "_save", delay_save)
+    try:
+        _tick(business)
+        assert host.pump() and saving.wait(4)
+        host.submit_user("Any update?", event_id="chat")
+        assert host.pump()
+    finally:
+        release.set()
+
+    record, = _records(host)
+    assert record["status"] == "discarded" and record["host_reason"] == "context_changed"
+    assert record["model_choice"] == "defer" and record["host_choice"] == "wake_system2"
+    assert "defer_started_at" not in record
 
 
 @pytest.mark.parametrize("change", ["routine_cursor", "phase", "permission", "sleep", "scene"])
@@ -301,7 +327,7 @@ def test_timeout_falls_back_without_counting_failed_engine_as_completed_review(r
     assert len(_background_turns(host)) == 3
 
 
-def test_one_hypothetical_defer_cap_survives_unrelated_chat(runtime):
+def test_five_minute_hypothetical_defer_cap_survives_unrelated_chat(runtime):
     business, create = runtime
     business.auto_adjust()
     host = create(FakeJev(), pet_card=True)
@@ -312,12 +338,50 @@ def test_one_hypothetical_defer_cap_survives_unrelated_chat(runtime):
 
     host.submit_user("What time is it?", event_id="chat")
     assert host.pump()
-    _tick(business, revision=72)
+    for tick in range(1, 10):
+        _tick(business, revision=71 + tick)
+        assert host.pump()
+        current, *_ = _records(host, tick + 1)
+        assert current["host_choice"] == "defer"
+        assert current["defer_started_at"] == first["tick_at"]
+
+    _tick(business, revision=81)
     assert host.pump()
-    second, _ = _records(host, 2)
-    assert second["model_choice"] == "defer"
-    assert second["host_choice"] == "wake_system2" and second["host_reason"] == "defer_cap"
-    assert len(_background_turns(host)) == 2
+    cap, *_ = _records(host, 11)
+    assert cap["model_choice"] == "defer"
+    assert cap["host_choice"] == "wake_system2" and cap["host_reason"] == "defer_cap"
+    assert "defer_started_at" not in cap
+
+    _tick(business, revision=82)
+    assert host.pump()
+    resumed, *_ = _records(host, 12)
+    assert resumed["host_choice"] == "defer"
+    assert resumed["defer_started_at"] == resumed["tick_at"]
+    assert len(_background_turns(host)) == 12
+
+
+def test_mixed_background_wake_breaks_the_defer_chain(runtime):
+    business, create = runtime
+    business.auto_adjust()
+    host = create(FakeJev(), pet_card=True)
+    _tick(business, revision=71)
+    assert host.pump()
+    first, = _records(host)
+    assert first["host_choice"] == "defer"
+
+    business.clock.advance(30)
+    with business.scheduler._transaction() as db:
+        business.scheduler._enqueue(db, event_id="resume", kind="resume", at=business.clock.wall_now(), reason="resume")
+    business.scheduler.poll()
+    assert host.pump()
+    assert set(_background_turns(host)[-1]["trigger_reasons"]) == {"tick", "resume"}
+
+    _tick(business, revision=73)
+    assert host.pump()
+    current, _ = _records(host, 2)
+    assert current["host_choice"] == "defer"
+    assert current["cap_key"] == first["cap_key"]
+    assert current["defer_started_at"] == current["tick_at"]
 
 
 @pytest.mark.parametrize("painted", [True, False])

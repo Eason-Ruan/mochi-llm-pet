@@ -54,10 +54,10 @@ def test_reference_ab_uses_same_wire_state_and_restores_deployed_prompt(monkeypa
     assert failed["candidate"]["jev"]["raw_defer"] is None
     assert failed["candidate"]["jev"]["could_defer"] is False
     assert failed["candidate"]["jev"]["http_status"] == 503
-    assert following["baseline"]["jev"]["host_reason"] == "defer_cap"
+    assert following["baseline"]["jev"]["host_reason"] == "model_defer"
     assert following["candidate"]["jev"]["host_reason"] == "model_defer"
     assert smoke["paired"]["raw_model"]["unscored"] == 1
-    assert smoke["paired"]["host_policy"]["candidate_regressed"] == 2
+    assert smoke["paired"]["host_policy"]["candidate_regressed"] == 1
     assert "private provider body" not in json.dumps(report)
     assert "test-dummy-key" not in json.dumps(report)
 

@@ -158,6 +158,16 @@ def test_near_deadline_mixed_wake_and_custom_timing_preserve_system2_path():
     assert "Ana" not in json.dumps(snapshot.state)
 
 
+def test_active_projection_keeps_an_overdue_reminder_as_evidence():
+    context = _context()
+    context["eligible_items"] = [_reminder(NOW, until=-5)]
+    assert _project(context).skip_reason == "deadline_near"
+    active = project_jev_snapshot(context, next_tick_in_s=30, share_text=False, active_gate=True)
+    assert active.skip_reason is None
+    assert active.state["candidates"][0] == {"kind": "reminder", "seconds_to_latest": -5}
+    assert "private-task-id" not in json.dumps(active.state)
+
+
 def test_previous_activity_is_retained_but_stale_interruptibility_fails_open():
     context = _context()
     context["last_observed_activity"]["relation"] = "previous"

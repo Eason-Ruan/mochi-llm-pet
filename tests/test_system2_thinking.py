@@ -5,6 +5,7 @@ import json
 from types import SimpleNamespace
 
 from deskpet.mocks.clock import FakeClock
+from deskpet.observation_v2.activity import ActivityRecorder, ActivitySample
 from deskpet.observation_v2.context import ObservationContextReader, RealtimeHead
 from deskpet.observation_v2.pipeline import ObservationStore
 from deskpet.observation_v2.routes import BAILIAN_BASE_URL, BAILIAN_OBSERVATION_MODEL, VISION, CloudRoute
@@ -245,7 +246,63 @@ def test_shadow_defer_does_not_skip_run_and_legacy_completion_is_a_separate_poin
     assert reader.snapshot()["runs"] == []
 
 
-def test_opted_in_summary_matches_active_visual_and_is_scrubbed_on_policy_change(tmp_path):
+def test_active_jev_mode_survives_staging_and_durable_deferral(tmp_path):
+    path = tmp_path / "business.db"
+    clock = FakeClock()
+    at = clock.wall_now()
+    settings = SettingsStore(path)
+    trace = ThinkingTrace(clock)
+    reader = _reader(path, clock, settings, trace)
+    store = AdmissionStore(path, "default")
+    event = {"kind": "background", "trigger_ids": ["tick-id"], "trigger_reasons": ["tick"], "kinds": ["tick"],
+             "wakes": [{"event_id": "tick-id", "kind": "tick", "reason": "tick", "at": timestamp(at)}]}
+    with store.write() as db:
+        store._insert(db, "tick", "background", event, None, at, at + timedelta(seconds=45), "test")
+        JevShadow._create_table(db)
+    admission = store.claim(at)
+    trace.record("tick", "claimed", source="background", reasons=["tick"])
+    clock.advance(1)
+    started_at = timestamp(clock.wall_now())
+    trace.record("tick", "jev_started", jev={"mode": "active"})
+    run, = reader.snapshot()["runs"]
+    assert (run["stage"], run["jev"]["mode"], run["jev"]["status"]) == ("claimed", "active", "evaluating")
+    assert run["jev"]["started_at"] == started_at
+    assert run["model_reviewed_at"] is None
+
+    clock.advance(2)
+    completed_at = timestamp(clock.wall_now())
+    result = {"status": "ok", "model_choice": "defer", "host_choice": "defer", "host_reason": "model_defer",
+              "confidence": .92, "latency_ms": 607, "sent_at": started_at}
+    trace.record("tick", "jev_finished", jev=result)
+    run, = reader.snapshot()["runs"]
+    assert (run["stage"], run["jev"]["mode"], run["jev"]["status"]) == ("claimed", "active", "ok")
+    assert run["jev"]["completed_at"] == completed_at
+    assert run["outcome"] is None
+
+    clock.advance(1)
+    finished = timestamp(clock.wall_now())
+    decision = {"as_of": timestamp(at), "finished_at": finished, "action": "jev_defer",
+                "reason_code": "jev_defer", "run_outcome": "jev_deferred"}
+    trace.record("tick", "finished", action="jev_defer", outcome="jev_deferred", reason_code="jev_defer")
+    run, = reader.snapshot()["runs"]
+    assert (run["action"], run["reason_code"], run["outcome"]) == ("jev_defer", "jev_defer", "jev_deferred")
+    assert [item["stage"] for item in run["events"]] == ["claimed", "jev_started", "jev_finished", "finished"]
+
+    with store.write() as db:
+        persisted = dict(result, mode="active", started_at=started_at, completed_at=completed_at)
+        db.execute("INSERT INTO s2_jev_shadow_records VALUES ('default','tick',?)", (json.dumps(persisted),))
+    store.finish(admission, decision, None, None, "test", expected_state="running")
+    replay, = _reader(path, clock, settings, ThinkingTrace(clock)).snapshot()["runs"]
+    assert (replay["action"], replay["reason_code"], replay["outcome"]) == ("jev_defer", "jev_defer", "jev_deferred")
+    assert replay["stage"] == "finished"
+    assert replay["ended_at"] == finished
+    assert replay["model_reviewed_at"] is None
+    assert (replay["jev"]["mode"], replay["jev"]["started_at"], replay["jev"]["completed_at"]) == (
+        "active", started_at, completed_at,
+    )
+
+
+def test_opted_in_summary_matches_active_visual_and_is_scrubbed_on_policy_change(tmp_path, monkeypatch):
     clock = FakeClock()
     at = clock.wall_now()
     path = tmp_path / "business.db"
@@ -266,30 +323,76 @@ def test_opted_in_summary_matches_active_visual_and_is_scrubbed_on_policy_change
                 INSERT INTO activities (activity_id,started_at,ended_at,duration_s,app_name,screen_locked,capture_status)
                 VALUES (1,?,?,0,'Editor',0,'captured')
             """, (timestamp(at), timestamp(at)))
-        def publish(capture, scope, revision):
+        def publish(capture, scope, revision, *, scene=sentence, kind="work", state="working"):
             now, mono = clock.wall_now(), clock.monotonic_now()
             with observation.connection:
-                observation._record_live_sample(now, mono)
+                observation._record_live_sample(now, mono, sample=ActivitySample(now, mono, screen_locked=False),
+                                                activity=observation.get_activity(1))
             observation.save_screen(MultimodalScreenObservation(
-                capture, 1, now, "ready", "vision", "ide", screen_summary=sentence,
-                activity_kind="work", unfiltered_desktop=True,
+                capture, 1, now, "ready", "vision", "ide", screen_summary=scene,
+                activity_kind=kind, unfiltered_desktop=True,
             ), processed_at=now, vision_scope=scope)
-            observation.save_observation(Observation("work", "working", "Other text", (), now, None, revision, capture),
+            reasons = ("sustained_activity", "screen_context") if state == "working" else ("activity_transition",)
+            observation.save_observation(Observation(kind, state, "Other text", reasons, now, None, revision, capture),
                                          published_at=now, monotonic_s=mono)
 
         publish("legacy", None, 1)
         reader = _reader(path, clock, settings, ThinkingTrace(clock),
                          ObservationContextReader(observation_path, boot_id="test-boot"))
         assert "Reviewing" not in reader.snapshot()["observation"]["summary"]
+        assert reader.snapshot(review_at=at - timedelta(seconds=1))["review_observation"]["status"] == "no_data"
 
         clock.advance(1)
         publish("capture", verified, 2)
+        selected = clock.wall_now()
         active = reader.snapshot()
         assert active["observation"]["status"] == "fresh"
         assert active["observation"]["summary"] == "Reviewing a workspace configuration. Contact [邮箱]."
-        revoked = routes.set_permission(VISION, False, expected=verified)
-        after_revoke = reader.snapshot()
+        clock.advance(0.5)
+        invalidated = clock.wall_now()
+        observation.invalidate_current(invalidated)
+        clock.advance(0.5)
+        publish("later", verified, 3, scene="Reading a browser page.", kind="leisure", state="available")
+        historical = reader.snapshot(review_at=selected)
+        assert historical["observation"]["summary"] == "Reading a browser page."
+        assert historical["review_observation"] == {
+            "status": "fresh", "observed_at": timestamp(selected), "activity_kind": "work",
+            "state": "working", "state_reason": "sustained_activity",
+            "summary": "Reviewing a workspace configuration. Contact [邮箱].",
+        }
+        assert reader.snapshot(review_at=invalidated)["review_observation"]["status"] == "context_changed"
+        with observation.connection:
+            observation.connection.execute("UPDATE screen_observations SET processed_at=? WHERE capture_id='capture'",
+                                           (timestamp(clock.wall_now()),))
+        late_frame = reader.snapshot(review_at=selected)["review_observation"]
+        assert late_frame["state_reason"] == "sustained_activity" and late_frame["summary"] is None
+        with observation.connection:
+            observation.connection.execute("UPDATE screen_observations SET processed_at=? WHERE capture_id='capture'",
+                                           (timestamp(selected),))
+            observation.connection.execute("UPDATE effective_observations SET visual_capture_id='later' WHERE observed_at=?",
+                                           (timestamp(selected),))
+        assert reader.snapshot(review_at=selected)["review_observation"]["summary"] is None
+        with observation.connection:
+            observation.connection.execute("UPDATE effective_observations SET visual_capture_id='capture' WHERE observed_at=?",
+                                           (timestamp(selected),))
+        summarize = reader._review_scene_summary
+
+        def revoke_after_read(*args):
+            nonlocal revoked
+            summary = summarize(*args)
+            assert summary == historical["review_observation"]["summary"]
+            revoked = routes.set_permission(VISION, False, expected=verified)
+            return summary
+
+        revoked = None
+        with monkeypatch.context() as patch:
+            patch.setattr(reader, "_review_scene_summary", revoke_after_read)
+            racing_revoke = reader.snapshot(review_at=selected)
+        assert racing_revoke["review_observation"]["summary"] is None
+        assert racing_revoke["observation"]["summary"] is None
+        after_revoke = reader.snapshot(review_at=selected)
         assert "Reviewing" not in after_revoke["observation"]["summary"]
+        assert after_revoke["review_observation"]["summary"] is None
         assert after_revoke["privacy_token"] != active["privacy_token"]
         granted = routes.set_permission(VISION, True, expected=revoked)
         restarted = _reader(path, clock, settings, ThinkingTrace(clock),
@@ -297,7 +400,7 @@ def test_opted_in_summary_matches_active_visual_and_is_scrubbed_on_policy_change
         assert "Reviewing" not in restarted.snapshot()["observation"]["summary"]
 
         clock.advance(1)
-        publish("authorized-again", granted, 3)
+        publish("authorized-again", granted, 4)
         assert "Reviewing" in restarted.snapshot()["observation"]["summary"]
         with observation.connection:
             observation.connection.execute("UPDATE activities SET document_name='workspace configuration'")
@@ -311,9 +414,59 @@ def test_opted_in_summary_matches_active_visual_and_is_scrubbed_on_policy_change
         routes.record_result(reverified, probe=True)
         assert "Reviewing" not in reader.snapshot()["observation"]["summary"]
         settings.update(expected_version=settings.read().version, observation_paused=True)
-        paused = reader.snapshot()
+        paused = reader.snapshot(review_at=selected)
         assert paused["observation"]["status"] == "paused" and paused["observation"]["summary"] is None
+        assert paused["review_observation"]["status"] == "paused"
         assert paused["privacy_token"] != active["privacy_token"]
+
+
+def test_historical_state_without_a_frame_requires_the_same_unlocked_producer_epoch(tmp_path):
+    clock = FakeClock()
+    path, observation_path = tmp_path / "business.db", tmp_path / "observation.db"
+    settings = SettingsStore(path)
+    current_lock = False
+    reader = _reader(path, clock, settings, ThinkingTrace(clock),
+                     ObservationContextReader(observation_path, boot_id="test-boot"), lock=lambda: current_lock)
+    with ObservationStore(observation_path, live=True, boot_id="test-boot") as store:
+        store.begin_live_run(clock.wall_now(), policy_generation=0)
+
+        def record(sample, activity, *_):
+            store._record_live_sample(sample.observed_at, sample.monotonic_s, sample=sample, activity=activity)
+
+        recorder = ActivityRecorder(store, platform="darwin", on_sample_write=record)
+
+        def publish(app, *, locked=False):
+            clock.advance(1)
+            at, mono = clock.wall_now(), clock.monotonic_now()
+            store.invalidate_current(at)
+            recorder.observe(ActivitySample(at, mono, app_name=app, screen_locked=locked, session_id="local"))
+            kind, state, reasons = ("unknown", "away", ("screen_locked",)) if locked else (
+                "unknown", "available", ("input_recovered",),
+            )
+            store.save_observation(Observation(kind, state, None, reasons, at, None, int(mono)),
+                                   published_at=at, monotonic_s=mono)
+            return at
+
+        before_lock = publish("Editor")
+        assert reader.snapshot(review_at=before_lock)["review_observation"]["state_reason"] == "input_recovered"
+        locked = publish(None, locked=True)
+        assert reader.snapshot(review_at=before_lock)["review_observation"]["status"] == "locked"
+        after_unlock = publish("Editor")
+        publish("Browser")
+        assert reader.snapshot(review_at=before_lock)["review_observation"]["status"] == "context_changed"
+        assert reader.snapshot(review_at=locked)["review_observation"]["status"] == "context_changed"
+        assert reader.snapshot(review_at=after_unlock)["review_observation"] == {
+            "status": "fresh", "observed_at": timestamp(after_unlock), "activity_kind": "unknown",
+            "state": "available", "state_reason": "input_recovered", "summary": None,
+        }
+        current_lock = None
+        assert reader.snapshot(review_at=after_unlock)["review_observation"]["status"] == "permission_unavailable"
+        current_lock = False
+        store.begin_live_run(clock.wall_now(), policy_generation=0)
+        publish("Browser")
+        assert reader.snapshot(review_at=after_unlock)["review_observation"]["status"] == "context_changed"
+        clock.advance(301)
+        assert reader.snapshot(review_at=after_unlock)["review_observation"]["status"] == "no_data"
 
 
 def test_missing_database_stays_missing_and_progress_is_bounded(tmp_path):

@@ -265,7 +265,7 @@ def _phase_candidate(phase):
     return None
 
 
-def _reminder_candidates(context, as_of, next_tick):
+def _reminder_candidates(context, as_of, next_tick, *, active_gate):
     items = context.get("eligible_items")
     if not isinstance(items, (list, tuple)) or as_of is None:
         return None, [], "candidate_unavailable"
@@ -293,12 +293,12 @@ def _reminder_candidates(context, as_of, next_tick):
                 times[key] = at
         latest = min((times[key] for key in ("remind_by", "expires_at") if key in times), default=None)
         seconds = (latest - as_of).total_seconds() if latest else None
-        if next_tick is not None:
+        if not active_gate and next_tick is not None:
             upcoming_edge = any(0 <= (edge - as_of).total_seconds() <= next_tick for edge in times.values())
             promised_check = times.get("next_check_at")
             if upcoming_edge or (promised_check and (promised_check - as_of).total_seconds() <= next_tick):
                 reason = "deadline_near"
-        if seconds is not None and seconds <= 0:
+        if not active_gate and seconds is not None and seconds <= 0:
             reason = "deadline_near"
         if rule.get("has_timing_context") or rule.get("timing_context"):
             # Jev never receives custom timing instructions. They may change
@@ -396,7 +396,7 @@ def _changes(review, last_review):
 
 
 def project_jev_snapshot(context: dict, *, next_tick_in_s: float | None, share_text: bool,
-                         last_review: JevReview | None = None) -> JevSnapshot:
+                         last_review: JevReview | None = None, active_gate: bool = False) -> JevSnapshot:
     """Allowlist a pure-tick state and keep the comparison keys on the host."""
     as_of = _at(context.get("as_of"))
     next_tick = next_tick_in_s if _number(next_tick_in_s, 60) and next_tick_in_s > 0 else None
@@ -421,7 +421,7 @@ def project_jev_snapshot(context: dict, *, next_tick_in_s: float | None, share_t
                     if unlocked and needs_visual else None)
     work, evidence = _capture_evidence(phase_window, activity, pause=pause)
     work_samples = work["sample_count"] if work else 0
-    candidates, keys, candidate_problem = _reminder_candidates(context, as_of, next_tick)
+    candidates, keys, candidate_problem = _reminder_candidates(context, as_of, next_tick, active_gate=active_gate)
     if candidates is not None and kind:
         candidates.append({"kind": kind, "seconds_to_latest": None})
         if len(candidates) > _MAX_CANDIDATES:
@@ -477,7 +477,7 @@ def project_jev_snapshot(context: dict, *, next_tick_in_s: float | None, share_t
         skip = "phase_unavailable"
     elif candidate_problem:
         skip = candidate_problem
-    elif due and phase["state"] == "running" and (due - as_of).total_seconds() <= next_tick:
+    elif not active_gate and due and phase["state"] == "running" and (due - as_of).total_seconds() <= next_tick:
         skip = "deadline_near"
     elif candidates and feedback_problem:
         skip = feedback_problem

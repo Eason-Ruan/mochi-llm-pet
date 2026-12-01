@@ -45,6 +45,23 @@ def test_default_privacy_and_settings_compare_and_swap(tmp_path):
     assert SettingsStore(path).read().version == 2
 
 
+def test_jev_mode_migrates_existing_settings_and_preserves_other_preferences(tmp_path):
+    path = tmp_path / "business.sqlite3"
+    store = SettingsStore(path)
+    original = Settings(version=4, default_focus_s=2100, observation_screenshots=True, observation_generation=2)
+    legacy = original.model_dump(exclude={"jev_mode"})
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE pet_settings SET settings = ?", (json.dumps(legacy),))
+
+    assert store.read() == original
+    saved = store.update(expected_version=4, jev_mode="active")
+    assert saved == original.model_copy(update={"version": 5, "jev_mode": "active"})
+    assert SettingsStore(path).read() == saved
+    with pytest.raises(ValueError):
+        store.update(expected_version=5, jev_mode="invalid")
+    assert store.read() == saved
+
+
 @pytest.mark.parametrize("platform,version,has_capture_api,scope", [
     ("darwin", "14.2", True, "all_displays_unfiltered"),
     ("darwin", "14.1.2", True, "foreground_window"),
@@ -338,6 +355,53 @@ def test_settings_widget_edits_document_permissions_together(tmp_path, monkeypat
         store.update(expected_version=version, **changes)
         panel.finish_preference_save(True)
         assert "本机记录 0 个来源 · 云端共享 0 个来源" == panel._document_permissions_label.text()
+    finally:
+        panel.close()
+
+
+@pytest.mark.parametrize("language,labels", [
+    ("zh", ["关闭", "影子评估", "实际延期"]),
+    ("en", ["Off", "Shadow evaluation", "Active deferral"]),
+])
+def test_settings_widget_edits_jev_mode_and_restores_it_after_save_failure(tmp_path, monkeypatch, language, labels):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("MOCHI_JEV_SHADOW", "1")
+    monkeypatch.delenv("MOCHI_JEV_ACTIVE", raising=False)
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication, QComboBox
+
+    from deskpet import i18n
+    from deskpet.c_ui.settings import SettingsPanel
+
+    monkeypatch.setattr(i18n, "_language", language)
+    app = QApplication.instance() or QApplication([])
+    store = SettingsStore(tmp_path / "business.sqlite3")
+    commands = []
+    panel = SettingsPanel(store, save_preferences=lambda version, changes: commands.append((version, changes)))
+    chooser = panel.findChild(QComboBox, "settings-jev_mode")
+
+    def select(mode):
+        index = chooser.findData(mode)
+        chooser.setCurrentIndex(index)
+        chooser.activated.emit(index)
+
+    try:
+        assert [chooser.itemText(index) for index in range(chooser.count())] == labels
+        assert chooser.currentData() == "shadow" and not commands
+        select("active")
+        assert commands == [(0, {"jev_mode": "active"})] and not chooser.isEnabled()
+        panel.finish_preference_save(False)
+        assert chooser.currentData() == "shadow" and chooser.isEnabled()
+        assert store.read().jev_mode is None
+
+        select("off")
+        assert commands[-1] == (0, {"jev_mode": "off"})
+        version, changes = commands[-1]
+        store.update(expected_version=version, **changes)
+        monkeypatch.setenv("MOCHI_JEV_ACTIVE", "1")
+        panel.finish_preference_save(True)
+        assert chooser.currentData() == store.read().jev_mode == "off"
+        assert chooser.isEnabled()
     finally:
         panel.close()
 

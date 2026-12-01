@@ -61,12 +61,32 @@ _OBSERVATION_STATUS = {
     "permission_unavailable": ("当前无法核验观测权限。", "Observation access could not be verified."),
 }
 
+_REVIEW_OBSERVATION_STATUS = {
+    "expired": ("所选时点的观测已过期。", "The observation had expired by the selected time."),
+    "context_changed": ("所选时点没有可核验的观测。", "No verified observation is available at the selected time."),
+    "no_data": ("所选时点没有观测记录。", "No observation was recorded at the selected time."),
+}
+
+_OBSERVATION_STATE_REASONS = {
+    "sustained_activity": ("近期有输入，且活动持续。", "Recent input and sustained activity."),
+    "activity_transition": ("活动刚发生切换。", "The activity had just changed."),
+    "input_recovered": ("桌面输入刚恢复。", "Desktop input had just resumed."),
+    "screen_locked": ("当时检测到锁屏。", "The screen was locked."),
+    "insufficient_signals": ("信号不足，无法判断状态。", "There was insufficient evidence to determine the state."),
+}
+
 _JEV_REASONS = {
     "priority_wake": ("有优先唤醒", "a priority wake is pending"),
     "low_confidence": ("置信度不足", "low confidence"),
     "defer_cap": ("已到连续延后上限", "the consecutive deferral limit was reached"),
     "context_changed": ("上下文已变化", "the context changed"),
     "not_applicable": ("本轮由事件直接触发", "an event triggered this turn directly"),
+}
+
+_JEV_DEFER_DETAILS = {
+    "no_candidate": ("本次没有符合条件的候选项。", "There was no eligible candidate for this check."),
+    "pending_offer": ("已有一条匹配的待处理建议。", "A matching suggestion was already pending."),
+    "unchanged_snapshot": ("相关活动和上下文没有变化。", "Relevant activity and context were unchanged."),
 }
 
 
@@ -136,6 +156,12 @@ def _run_steps(run):
     started, ended = _time(run.get("started_at")), _time(run.get("ended_at"))
     if not any(step.stage in {"queued", "claimed"} for step in steps):
         steps.append(_Step(run, started or _time(run.get("woke_at")), "claimed" if started else "queued"))
+    jev = run.get("jev") or {}
+    if jev.get("mode") == "active":
+        for field, stage in (("started_at", "jev_started"), ("completed_at", "jev_finished")):
+            at = _time(jev.get(field))
+            if at and not any(step.stage == stage for step in steps):
+                steps.append(_Step(run, at, stage))
     reviewed = _time(run.get("model_reviewed_at"))
     if reviewed and not any(step.stage == "model_reviewed" for step in steps):
         steps.append(_Step(run, reviewed, "model_reviewed"))
@@ -152,9 +178,12 @@ def _run_steps(run):
 def _latest_step(run):
     steps = _run_steps(run)
     stage = run.get("stage")
-    # Jev and UI delivery can complete independently of the System 2 turn.
     if stage in _TERMINAL_STAGES:
         return next(step for step in reversed(steps) if step.stage == stage)
+    jev = run.get("jev") or {}
+    if jev.get("mode") == "active" and jev.get("status") not in {"disabled", "not_applicable"}:
+        return steps[-1]
+    # A shadow evaluation can complete independently of the System 2 turn.
     return next((step for step in reversed(steps) if not step.stage.startswith("jev_")), steps[-1])
 
 
@@ -203,6 +232,9 @@ def _progress(step: _Step, clock, *, live):
             return tr("已替代", "Superseded"), tr("后续操作替代了本轮。", "A later action replaced this turn.")
         if stage == "expired":
             return tr("已过期", "Expired"), tr("本轮已超过可执行时限。", "The deadline for this turn passed.")
+        if stage == "finished" and outcome == "jev_deferred":
+            return (tr("Jev 延后", "Deferred by Jev"),
+                    tr("System 2 跳过了本次例行巡检。", "System 2 skipped this periodic check."))
         shown_at = _time(presentation.get("shown_at"))
         if outcome in {"failed", "rejected", "error"} or run.get("reason_code") == "model_unavailable":
             detail = tr("本轮遇到错误，执行未完成。", "An error prevented this turn from completing.")
@@ -255,9 +287,21 @@ def _progress(step: _Step, clock, *, live):
         if step.tool == "context.read":
             return tr("读取上下文", "Reading context"), tr("正在读取近期活动。", "System 2 is reading recent activity.")
         return tr("工具运行中", "Tool running"), tr("System 2 正在调用工具。", "System 2 is calling a tool.")
+    jev = run.get("jev") or {}
+    if stage == "jev_finished":
+        if jev.get("status") == "bypassed":
+            return tr("已旁路 Jev", "Jev bypassed"), _jev_text(run, step)[1]
+        if jev.get("status") in {"disabled", "not_applicable", "unavailable"}:
+            return tr("Jev 未运行", "Jev did not run"), _jev_text(run, step)[1]
+    if stage in {"jev_started", "jev_finished"} and jev.get("mode") == "active":
+        if stage == "jev_started":
+            return (tr("Jev 评估开始", "Jev evaluation started"),
+                    tr("Jev 开始评估本次巡检。", "Jev began evaluating this periodic check."))
+        return (tr("Jev 评估结束", "Jev evaluation finished"),
+                tr("Jev 已结束本次评估。", "Jev finished evaluating this periodic check."))
     messages = {
         "queued": (("排队中", "Queued"), ("已收到唤醒，等待开始。", "A wake is queued.")),
-        "claimed": (("开始检查", "Check started"), ("System 2 已开始检查。", "System 2 started a check.")),
+        "claimed": (("已接收唤醒", "Wake claimed"), ("宿主已接收本轮唤醒。", "The host claimed this wake.")),
         "preparing": (("准备中", "Preparing"), ("System 2 正在准备本轮。", "System 2 is preparing this turn.")),
         "observation_bound": (("输入已准备", "Input prepared"),
                               ("本轮首次输入已确定。", "The initial input for this turn is ready.")),
@@ -276,16 +320,21 @@ def _progress(step: _Step, clock, *, live):
 
 def _jev_text(run, step=None):
     jev = run.get("jev") or {}
-    status = jev.get("status")
-    jev_started = _time(jev.get("started_at"))
-    completed = _time(jev.get("completed_at"))
-    started = _time(run.get("started_at"))
-    if step and step.at and jev_started and step.at < jev_started:
-        status = "no_record"
-    elif step and (step.stage == "jev_started" or (step.at and completed and step.at < completed)):
-        status = "evaluating"
+    deferred = (run.get("stage") == "finished" and run.get("outcome") == "jev_deferred"
+                and (step is None or step.stage == "finished"))
+    status = "ok" if deferred else jev.get("status")
+    active = deferred or jev.get("mode") == "active"
+    mode = tr("生效", "Active") if active else tr("影子", "Shadow")
+    started_at = _time(jev.get("started_at"))
+    completed_at = _time(jev.get("completed_at"))
+    if step and not deferred:
+        if (active and step.stage in {"queued", "claimed"}
+                or step.at and started_at and step.at < started_at):
+            status = "no_record"
+        elif step.stage == "jev_started" or (step.at and completed_at and step.at < completed_at):
+            status = "evaluating" if started_at or step.stage == "jev_started" else "no_record"
     if status == "evaluating":
-        return tr("影子 · 评估中", "Shadow · Evaluating"), tr("Jev 正在评估本次巡检。", "Jev is evaluating this periodic check.")
+        return f'{mode} · {tr("评估中", "Evaluating")}', tr("Jev 正在评估本次巡检。", "Jev is evaluating this periodic check.")
     if status == "not_applicable":
         return (tr("本次未运行", "Did not run"),
                 tr("本轮为本地操作。" if run.get("source") == "local" else "本轮直接进入 System 2。",
@@ -294,7 +343,7 @@ def _jev_text(run, step=None):
         return tr("本次未运行", "Did not run"), tr("Jev 未启用或配置不可用。", "Jev was disabled or its configuration was unavailable.")
     if status == "bypassed":
         reason = _label(_JEV_REASONS, jev.get("host_reason"))
-        return (tr("影子 · 已旁路", "Shadow · Bypassed"),
+        return (f'{mode} · {tr("已旁路", "Bypassed")}',
                 tr("已旁路 Jev（{reason}）。", "Jev was bypassed ({reason}).").format(reason=reason)
                 if reason else tr("本次巡检旁路 Jev。", "This check bypassed Jev."))
     if status in {None, "no_record"}:
@@ -305,18 +354,35 @@ def _jev_text(run, step=None):
         metrics.append(f'{jev["confidence"]:.0%}')
     if isinstance(jev.get("latency_ms"), (float, int)):
         metrics.append(f'{jev["latency_ms"]:.0f} ms')
-    choice = _label({"defer": ("延后", "Defer"), "wake_system2": ("唤醒", "Wake")}, jev.get("model_choice"))
+    if deferred:
+        return " · ".join([mode, tr("延后", "Defer"), *metrics]), _label(_JEV_DEFER_DETAILS, jev.get("host_reason"))
+    host_choice = jev.get("host_choice")
+    host_reason = jev.get("host_reason")
+    choice = _label({"defer": ("延后", "Defer"), "wake_system2": ("唤醒", "Wake")},
+                    host_choice if active else jev.get("model_choice"))
     if status == "ok":
-        headline = " · ".join([tr("影子", "Shadow"), *([choice] if choice else []), *metrics])
-        host = _label({"defer": ("延后", "defer"), "wake_system2": ("唤醒", "wake")}, jev.get("host_choice"))
-        reason = _label(_JEV_REASONS, jev.get("host_reason"))
+        headline = " · ".join(filter(None, [mode, choice, *metrics]))
+        reason = _label(_JEV_REASONS, host_reason)
+        if active:
+            if host_choice == "defer":
+                return headline, tr("Jev 建议延后本次巡检。", "Jev recommended deferring this periodic check.")
+            if host_choice == "wake_system2" and host_reason == "defer_cap":
+                return headline, tr("已达连续延后上限，宿主要求 System 2 巡检。",
+                                    "The host required a System 2 check because the consecutive deferral limit was reached.")
+            if host_choice == "wake_system2":
+                detail = (tr("宿主选择唤醒 System 2（{reason}）。", "The host chose to wake System 2 ({reason}).").format(reason=reason)
+                          if reason else tr("宿主选择唤醒 System 2。", "The host chose to wake System 2."))
+                return headline, detail
+            return headline, ""
+        host = _label({"defer": ("延后", "defer"), "wake_system2": ("唤醒", "wake")}, host_choice)
         detail = (tr("宿主评估为{host}（{reason}）。", "The host would {host} ({reason}).").format(host=host, reason=reason)
-                  if host and reason else tr("宿主评估为{host}。", "Host assessment: {host}.").format(host=host)
+                  if host and reason else tr("宿主原本会选择{host}。", "The host would {host}.").format(host=host)
                   if host else "")
+        started = _time(run.get("started_at"))
         if started and (not step or not step.at or step.at >= started):
             detail += tr(" 巡检照常开始。", " System 2 started as usual.")
         return headline, detail.strip()
-    headline = " · ".join([tr("影子 · 未完成", "Shadow · Incomplete"), *metrics])
+    headline = " · ".join([mode, tr("未完成", "Incomplete"), *metrics])
     return headline, (tr("当时的上下文已变化，结果已作废。", "Context changed and the result was discarded.")
                       if status == "discarded" else tr("没有得到有效的 Jev 判断。", "Jev returned no usable assessment."))
 
@@ -436,31 +502,32 @@ class _Timeline(QWidget):
 
 
 class _SnapshotResult(QObject):
-    ready = pyqtSignal(int, object)
+    ready = pyqtSignal(int, object, object)
 
 
 class _SnapshotRead(QRunnable):
-    def __init__(self, read, result, epoch, cancelled):
+    def __init__(self, read, result, epoch, cancelled, review_at):
         super().__init__()
         self._read, self._result = read, result
         self._epoch, self._cancelled = epoch, cancelled
+        self._review_at = review_at
 
     def run(self):
         snapshot = None
         if not self._cancelled.is_set():
             try:
-                snapshot = self._read()
+                snapshot = self._read() if self._review_at is None else self._read(review_at=self._review_at)
             except Exception as error:
                 # The optional pane must not take down the desktop UI on a reader failure.
                 _LOG.warning("Thinking snapshot unavailable (%s)", type(error).__name__)
                 snapshot = {"observation": {"status": "permission_unavailable"}}
-        self._result.ready.emit(self._epoch, snapshot)
+        self._result.ready.emit(self._epoch, self._review_at, snapshot)
 
 
 class ThinkingWindow(QFrame):
     """Inspect recent background checks without changing the foreground editor."""
 
-    def __init__(self, pet, snapshot: Callable[[], dict], *, timezone: str | tzinfo | None = None):
+    def __init__(self, pet, snapshot: Callable[..., dict], *, timezone: str | tzinfo | None = None):
         flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
                  | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
         super().__init__(pet, flags)
@@ -477,6 +544,7 @@ class ThinkingWindow(QFrame):
         self._surface_alpha = _SURFACE_ALPHA
         self._view = {}
         self._live_snapshot = None
+        self._review_observation = None
         self._selected = None
         self._steps = []
         self._open = False
@@ -562,6 +630,8 @@ class ThinkingWindow(QFrame):
         self._initial_observation = _text(self, "thinking-initial-observation", size=11, color=_MUTED, wrap=True)
         observation_footer.addWidget(self._initial_observation)
         body.addLayout(observation_footer)
+        self._observation_reason = _text(self, "thinking-observation-reason", size=11, color=_MUTED, wrap=True)
+        body.addWidget(self._observation_reason)
 
     def _section_row(self, body, key, title):
         row = QHBoxLayout()
@@ -613,6 +683,7 @@ class ThinkingWindow(QFrame):
         self._pet.set_thinking_open(False)
         self._view = {}
         self._live_snapshot = None
+        self._review_observation = None
         self._steps = []
         self._selected = None
         self._render()
@@ -689,9 +760,12 @@ class ThinkingWindow(QFrame):
         if not self._open or not self.isVisible() or self._read_cancel is not None:
             return
         self._read_cancel = Event()
-        QThreadPool.globalInstance().start(_SnapshotRead(self._read, self._result, self._epoch, self._read_cancel))
+        review_at = self._steps[self._selected].at if self._selected is not None else None
+        QThreadPool.globalInstance().start(
+            _SnapshotRead(self._read, self._result, self._epoch, self._read_cancel, review_at)
+        )
 
-    def _read_finished(self, epoch, snapshot):
+    def _read_finished(self, epoch, review_at, snapshot):
         self._read_cancel = None
         if not self._open or not self.isVisible():
             return
@@ -702,15 +776,24 @@ class ThinkingWindow(QFrame):
         if snapshot.get("desktop_status") in {"locked", "sleeping"} or observation.get("status") in {"locked", "sleeping"}:
             self.close()
             return
-        self._live_snapshot = snapshot
+        self._live_snapshot = {key: value for key, value in snapshot.items() if key != "review_observation"}
         if self._selected is not None:
             previous_status = (self._view.get("observation") or {}).get("status")
             status = observation.get("status")
             if (snapshot.get("privacy_token") == self._view.get("privacy_token") and
                     not (status != previous_status and status in {"paused", "permission_unavailable"})):
+                if review_at != self._steps[self._selected].at:
+                    self._refresh()
+                    return
+                review = snapshot.get("review_observation") or {}
+                if review != self._review_observation:
+                    self._review_observation = review
+                    self._render()
+                    self._reposition()
                 return
             self._selected = None
-        self._install_snapshot(snapshot)
+            self._review_observation = None
+        self._install_snapshot(self._live_snapshot)
 
     def _install_snapshot(self, snapshot):
         self._view = snapshot
@@ -745,12 +828,16 @@ class ThinkingWindow(QFrame):
     def _freeze(self, index):
         if self._selected is None:
             self._view, self._steps = deepcopy((self._view, self._steps))
-        self._selected = index
+        if self._selected != index:
+            self._selected = index
+            self._review_observation = None
         self._render()
         self._reposition()
+        self._refresh()
 
     def _resume(self):
         self._selected = None
+        self._review_observation = None
         if self._live_snapshot is not None:
             self._install_snapshot(self._live_snapshot)
         self._refresh()
@@ -794,30 +881,43 @@ class ThinkingWindow(QFrame):
         jev, jev_detail = _jev_text(run, selected if reviewing else None)
         self._jev_head.setText(jev)
         self._jev_detail.setText(jev_detail)
-        self._show_observation(view.get("observation") or {}, selected, reviewing)
+        self._show_observation(self._review_observation if reviewing else view.get("observation"), selected, reviewing)
 
     def _show_observation(self, obs, selected, reviewing):
         self._observation_title.setText(tr("回看观测", "Observation in review") if reviewing
                                         else tr("最新观测", "Latest Observation"))
+        pending = reviewing and selected.at is not None and obs is None
+        obs = obs or {}
         observed_at = _time(obs.get("observed_at"))
-        active = obs.get("status") == "fresh" and observed_at is not None
+        active = (obs.get("status") == "fresh" and observed_at is not None
+                  and (not reviewing or selected.at is not None and observed_at <= selected.at))
         state_label = ""
-        if reviewing and selected.at and active and observed_at > selected.at:
-            active = False
-            detail = tr("此快照没有回看时点的观测。", "This snapshot has no observation for that point in time.")
+        if pending:
+            detail = tr("正在读取回看观测。", "Loading the observation for the selected time.")
         elif active:
             kind = _label({"work": ("工作", "Work"), "study": ("学习", "Study"), "leisure": ("休闲", "Leisure"),
                            "other": ("其他", "Other")}, obs.get("activity_kind"), ("分类未知", "Unknown activity"))
-            state = _label({"working": ("忙碌", "Working"), "available": ("可用", "Available"),
+            state = _label({"working": ("使用中", "Using"), "available": ("可用", "Available"),
                             "away": ("离开", "Away")}, obs.get("state"), ("状态未知", "Unknown state"))
-            detail = obs.get("summary") or tr("已收到当前观测。", "A current observation is available.")
+            detail = obs.get("summary")
+            if not detail:
+                detail = (tr("没有可显示的场景描述。", "No scene description is available.")
+                          if reviewing else tr("已收到当前观测。", "A current observation is available."))
             state_label = f"● {kind} / {state}"
         else:
-            detail = _label(_OBSERVATION_STATUS, obs.get("status"), _OBSERVATION_STATUS["no_data"])
+            status = obs.get("status")
+            if reviewing:
+                detail = _label(_REVIEW_OBSERVATION_STATUS, status,
+                                _OBSERVATION_STATUS.get(status, _REVIEW_OBSERVATION_STATUS["no_data"]))
+            else:
+                detail = _label(_OBSERVATION_STATUS, status, _OBSERVATION_STATUS["no_data"])
         self._observation_time.setText(self._clock(observed_at) if active else "—")
         self._observation_detail.setText(detail)
         self._observation_state.setText(state_label)
         self._observation_state.setVisible(bool(state_label))
+        reason = _label(_OBSERVATION_STATE_REASONS, obs.get("state_reason")) if active else ""
+        self._observation_reason.setText(reason)
+        self._observation_reason.setVisible(bool(reason))
         run = selected.run if selected else {}
         initial = _time((run.get("initial_observation") or {}).get("observed_at"))
         withheld = obs.get("status") in {"paused", "permission_unavailable"}

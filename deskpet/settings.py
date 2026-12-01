@@ -24,6 +24,7 @@ _OBSERVATION_PRIVACY_FIELDS = {
 }
 # Allow a concurrent business commit to finish before treating policy as unavailable.
 OBSERVATION_POLICY_READ_TIMEOUT_S = 0.15
+JevMode = Literal["off", "shadow", "active"]
 
 
 class SettingsConflict(ValueError):
@@ -57,6 +58,7 @@ class Settings(BaseModel):
     observation_paused: bool = False
     observation_generation: int = Field(ge=0, default=0)
     input_mode: Literal["voice", "typing"] = "typing"
+    jev_mode: JevMode | None = None
 
     @field_validator("observation_excluded_apps")
     @classmethod

@@ -112,8 +112,10 @@ def test_natural_focus_and_break_include_confirmed_habit_successors_once(desktop
     env.sessions.pump()
     next_focus = env.sessions.current_phase()
     assert (next_focus.kind, next_focus.source) == ("focus", "habit")
+    runtime.scheduler.poll()
     assert runtime.host.pump()
     assert len(engine.turns) == 2
+    assert set(engine.turns[-1]["event"]["trigger_reasons"]) == {"phase_elapsed", "tick"}
     elapsed, = engine.turns[-1]["event"]["phase_elapsed"]
     assert elapsed["phase_id"] == rest.id
     assert elapsed["successor"]["id"] == next_focus.id
@@ -546,7 +548,7 @@ def test_resume_without_a_departure_uses_only_checkpointed_focus(desktop):
     active = env.sessions.current_phase()
     assert (active.id, active.state, active.actual_focus_s) == (focus.id, "paused", 10)
     assert runtime.host.pump()
-    assert engine.turns[0]["event"]["trigger_reasons"] == ["resume"]
+    assert set(engine.turns[0]["event"]["trigger_reasons"]) == {"resume", "tick"}
 
 
 def publish(env, store, state, revision, *, app=None, domain=None):

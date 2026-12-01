@@ -442,7 +442,8 @@ class AdmissionStore:
         return _failure(command_id, "RESULT_UNKNOWN") if uncertain else None
 
     def finish(self, admission, decision, reply, session_id, prompt_version, *, expected_state,
-               recover_wakes=None, review_scope=None, model_reviewed_at=None, jev_review=None) -> bool:
+               recover_wakes=None, review_scope=None, model_reviewed_at=None, jev_review=None,
+               before_finish=None) -> bool:
         with self.write() as db:
             if not self._owned(db):
                 return False
@@ -450,6 +451,11 @@ class AdmissionStore:
                              (admission.admission_id,)).fetchone()
             if not row or row["state"] != expected_state:
                 return False
+            if before_finish is not None:
+                existing = db.execute("SELECT 1 FROM s2_decisions WHERE decision_id=?",
+                                      (admission.admission_id,)).fetchone()
+                if existing or not before_finish(db):
+                    return False
             inserted = db.execute("""INSERT OR IGNORE INTO s2_decisions
                 (decision_id, user_scope, as_of, record, model_reviewed_at, jev_review) VALUES (?, ?, ?, ?, ?, ?)""",
                                   (admission.admission_id, self.scope, decision["as_of"], json_text(decision),
@@ -500,19 +506,20 @@ class AdmissionStore:
             ORDER BY rowid DESC LIMIT 1
         """, (self.scope, admission_id)).fetchone()
 
-    def decisions(self, count=12, *, background_only=False, current_chat_only=False, db=None):
+    def decisions(self, count=12, *, background_only=False, current_chat_only=False, exclude_jev_defers=False, db=None):
         with (self.connect() if db is None else nullcontext(db)) as db:
             statement = """
                 SELECT d.record FROM s2_decisions AS d
                 JOIN s2_admissions AS a ON a.admission_id = d.decision_id
                 WHERE d.user_scope = ? AND (? = 0 OR a.source = 'background')
+                AND (? = 0 OR json_extract(d.record, '$.run_outcome') IS NOT 'jev_deferred')
                 AND (? = 0 OR (a.source = 'user' AND a.sequence > COALESCE((
                     SELECT admission_cutoff FROM s2_chat_history WHERE user_scope = a.user_scope
                 ), 0)))
                 ORDER BY d.rowid DESC LIMIT ?
             """
             return tuple(json.loads(row["record"]) for row in db.execute(
-                statement, (self.scope, background_only, current_chat_only, count),
+                statement, (self.scope, background_only, exclude_jev_defers, current_chat_only, count),
             ))
 
     def ui_events(self):

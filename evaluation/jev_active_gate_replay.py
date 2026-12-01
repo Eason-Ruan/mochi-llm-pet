@@ -99,7 +99,7 @@ def replay_timeline(cohort, timeline, arm, settings_path, *, settings=None, advi
                 last_review = snapshot.review
         else:
             system2 = _system2_status("skipped_by_gate")
-            previous_defer = dict(tick_at=now.isoformat(), cap_key=jev_shadow.jev_cap_key(snapshot), host_choice="defer")
+            previous_defer = jev_shadow.jev_defer_record(snapshot, previous_defer, as_of=now)
 
         row = dict(
             cohort=cohort, case=case.id, scenario=case.scenario, tick=case.tick, expected=case.expected,

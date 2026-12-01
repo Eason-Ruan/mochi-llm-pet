@@ -122,7 +122,7 @@ def _model_view(model):
 
 def _settings_view(settings):
     return {key: value for key, value in settings.to_dict().items()
-            if not key.startswith(("observation_", "document_"))}
+            if not key.startswith(("observation_", "document_")) and key != "jev_mode"}
 
 
 class System2ToolExecutor:

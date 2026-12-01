@@ -13,7 +13,7 @@ import sqlite3
 from threading import Lock
 
 from deskpet.i18n import tr
-from deskpet.observation_v2.context import ObservationContextReader, _name_key, _without_document_name
+from deskpet.observation_v2.context import ObservationContextReader, _current, _name_key, _without_document_name
 from deskpet.observation_v2.documents import is_mochi_app
 from deskpet.observation_v2.realtime import sample_realtime_clock
 from deskpet.observation_v2.routes import VISION, _capability_probe_version
@@ -30,6 +30,7 @@ _WINDOW = timedelta(minutes=5)
 _LIMIT = 50
 _EVENT_LIMIT = 24
 _SUMMARY_LIMIT = 150
+_LOCK_ACTIVITY_LIMIT = 1024
 _TIMEOUT = 0.02
 _STAGES = {
     "claimed", "preparing", "observation_bound", "model_requested", "tool_started",
@@ -50,15 +51,22 @@ _DECISIONS = _FAILURES | {value.lower() for value in _ERRORS} | {
     "quiet", "busy", "focus_active", "not_fresh", "no_eligible_items", "no_meaningful_change",
     "awaiting_response", "recent_refusal", "habit_successor_started", "meeting_preparation",
     "time_sensitive", "available", "working", "accepted", "applied", "pending", "duplicate", "rejected", "timeout",
+    "jev_defer",
 }
 _TOOLS = {definition.canonical_name for definition in tool_definitions}
-_ACTIONS = _TOOLS | _FAILURES | {"quiet", "reply"}
+_ACTIONS = _TOOLS | _FAILURES | {"quiet", "reply", "jev_defer"}
 _OUTCOMES = THINKING_TOOL_OUTCOMES | {"shown", "interrupted", "answered"}
+_RUN_OUTCOMES = _OUTCOMES | {"jev_deferred"}
 _TOOL_STATUSES = _OUTCOMES | {"applied", "pending", "running", "timeout", "success", "ok"}
 _KINDS = {"work", "study", "leisure", "other", "unknown"}
 _OBSERVATION_STATES = {"working", "available", "away", "unknown"}
+_STATE_REASONS = {
+    "working": {"sustained_activity"}, "available": {"activity_transition", "input_recovered"},
+    "away": {"screen_locked"}, "unknown": {"insufficient_signals"},
+}
 _CURRENT_STATUSES = {"fresh", "no_data", "expired", "context_changed"}
 _OBSERVATION_READS = {"current", "history", "current_and_history", "empty"}
+_JEV_MODES = {"shadow", "active"}
 _JEV_CHOICES = {"wake_system2", "defer"}
 _JEV_STATUSES = {
     "no_record", "disabled", "started", "evaluating", "not_applicable", "unavailable", "bypassed",
@@ -149,12 +157,49 @@ def _observation(value):
     }
 
 
+def _observation_view(status, current=None, *, summary=None):
+    view = {"status": status, "observed_at": None, "state": None, "activity_kind": None,
+            "state_reason": None, "summary": summary}
+    if current is not None:
+        state = _choice(current.state, _OBSERVATION_STATES)
+        reason = next((reason for reason in current.reason_codes if _choice(reason, _STATE_REASONS.get(state, ()))), None)
+        view.update(observed_at=_iso(current.observed_at), state=state,
+                    activity_kind=_choice(current.activity_kind, _KINDS), state_reason=reason)
+    return view
+
+
+def _vision_binding(route_epoch):
+    return next(((route, consent) for role, route, consent, permission, verified, present in route_epoch
+                 if role == VISION and permission == 1 and present == 1
+                 and verified == _capability_probe_version(VISION)), None)
+
+
+def _scrub_visual_summary(visual, settings):
+    if (visual is None or visual["document_status"] == "private_window" or visual["screen_locked"] == 1
+            or is_mochi_app(visual["app_name"])):
+        return None
+    apps, domains = settings.observation_excluded_apps, settings.observation_excluded_domains
+    app = (visual["app_name"] or "").casefold()
+    domain = (visual["domain"] or "").casefold()
+    if ((apps and not app) or (domains and not domain)
+            or any(name in app for name in apps)
+            or any(domain == host or domain.endswith(f".{host}") for host in domains)):
+        return None
+    summary = validated_screen_summary(visual["screen_summary"])
+    names = frozenset(_name_key(visual[key]) for key in ("document_name", "visual_document") if visual[key])
+    clean = _without_document_name(redact_text(summary), names) if summary else None
+    return clean if not clean or len(clean) <= _SUMMARY_LIMIT else clean[:_SUMMARY_LIMIT - 1].rstrip() + "…"
+
+
 def _jev(value, *, fallback="no_record"):
     value = _object(value)
     status = _choice(value.get("status"), _JEV_STATUSES) or fallback
     requested = value.get("requested") is True or _time(value.get("sent_at")) is not None
+    mode = _choice(value.get("mode"), _JEV_MODES)
+    if mode is None and status not in {"disabled", "not_applicable", "no_record"}:
+        mode = "shadow"
     return {
-        "mode": None if status in {"disabled", "not_applicable"} else "shadow",
+        "mode": mode,
         "status": "evaluating" if status == "started" else status,
         "requested": requested,
         "model_choice": _choice(value.get("model_choice"), _JEV_CHOICES) if requested else None,
@@ -259,17 +304,19 @@ class ThinkingTrace:
                 run["model_reviewed_at"] = at
             elif stage == "finished":
                 run.update(ended_at=at, elapsed_ms=elapsed, action=_choice(fields.get("action"), _ACTIONS),
-                           outcome=_choice(fields.get("outcome"), _OUTCOMES),
+                           outcome=_choice(fields.get("outcome"), _RUN_OUTCOMES),
                            reason_code=_choice(fields.get("reason_code"), _DECISIONS))
             elif stage == "jev_started":
                 if run["jev"]["status"] != "no_record":
                     return
-                run["jev"] = _jev({"status": "started", "started_at": at})
+                value = _object(fields.get("jev"))
+                run["jev"] = _jev({"mode": value.get("mode"), "status": "started", "started_at": at})
             elif stage == "jev_finished":
                 if run["jev"]["status"] not in {"no_record", "evaluating"}:
                     return
                 value = _object(fields.get("jev"))
-                run["jev"] = _jev({**value, "completed_at": value.get("completed_at") or at,
+                mode = _choice(value.get("mode"), _JEV_MODES) or run["jev"]["mode"]
+                run["jev"] = _jev({**value, "mode": mode, "completed_at": value.get("completed_at") or at,
                                    "started_at": value.get("started_at") or run["jev"]["started_at"]})
             if stage not in {"jev_started", "jev_finished"}:
                 run["stage"] = stage
@@ -285,7 +332,7 @@ class ThinkingTrace:
 
 
 class ThinkingReader:
-    """Combine local trace data, scoped durable results and the latest Observation."""
+    """Combine local trace data, scoped durable results and desktop Observations."""
 
     def __init__(self, path, *, clock, settings, observation_reader, lock_probe, trace, sleeping=None):
         self._path = Path(path).expanduser().resolve()
@@ -341,9 +388,7 @@ class ThinkingReader:
         if settings.observation_screen_scope != "all_displays_unfiltered":
             return cloud_screen_text(current.summary, summary=True) if not apps and not domains else None
         reader = self._observation_reader
-        vision_binding = next(((route, consent) for role, route, consent, permission, verified, present in route_epoch
-                               if role == VISION and permission == 1 and present == 1
-                               and verified == _capability_probe_version(VISION)), None)
+        vision_binding = _vision_binding(route_epoch)
         if type(reader) is not ObservationContextReader or current.visual_capture_id is None or vision_binding is None:
             return None
         # Only the screen frame bound to the validated current publication.
@@ -364,24 +409,12 @@ class ThinkingReader:
                     AND s.vision_user_scope=? AND s.vision_route_generation=? AND s.vision_consent_generation=?
             """, (head.producer_generation, head.publication_cursor, settings.observation_generation,
                   current.visual_capture_id, _iso(at), self._scope, *vision_binding)).fetchone()
-        if (visual is None or visual["document_status"] == "private_window" or visual["screen_locked"] == 1
-                or is_mochi_app(visual["app_name"])):
-            return None
-        app = (visual["app_name"] or "").casefold()
-        domain = (visual["domain"] or "").casefold()
-        if ((apps and not app) or (domains and not domain)
-                or any(name in app for name in apps)
-                or any(domain == host or domain.endswith(f".{host}") for host in domains)):
-            return None
-        summary = validated_screen_summary(visual["screen_summary"])
-        names = frozenset(_name_key(visual[key]) for key in ("document_name", "visual_document") if visual[key])
-        clean = _without_document_name(redact_text(summary), names) if summary else None
-        return clean if not clean or len(clean) <= _SUMMARY_LIMIT else clean[:_SUMMARY_LIMIT - 1].rstrip() + "…"
+        return _scrub_visual_summary(visual, settings)
 
     def _latest_observation(self, privacy):
         desktop = self._desktop()
         status = desktop if desktop != "active" else "no_data"
-        latest = {"status": status, "observed_at": None, "state": None, "activity_kind": None, "summary": None}
+        latest = _observation_view(status)
         marker = (None, 0, None)
         if desktop != "active":
             return latest, desktop, marker
@@ -429,11 +462,88 @@ class ThinkingReader:
         latest["status"] = _choice(head.current_status, _CURRENT_STATUSES) or "no_data"
         current = head.current
         if latest["status"] == "fresh" and current is not None and current.observed_at <= sample[0]:
-            kind = _choice(current.activity_kind, _KINDS) or "unknown"
-            state = _choice(current.state, _OBSERVATION_STATES) or "unknown"
-            latest.update(observed_at=_iso(current.observed_at), state=state, activity_kind=kind,
-                          summary=summary or _coarse_summary(kind, state))
+            latest = _observation_view("fresh", current,
+                                       summary=summary or _coarse_summary(current.activity_kind, current.state))
         return latest, desktop, marker
+
+    def _review_scene_summary(self, db, row, observed, published, settings, route_epoch):
+        if not settings.observation_screenshots or row["visual_capture_id"] is None:
+            return None
+        unfiltered = settings.observation_screen_scope == "all_displays_unfiltered"
+        visual = db.execute("""
+            SELECT s.screen_summary, s.document_name AS visual_document, a.document_name,
+                   a.app_name, a.domain, a.document_status, a.screen_locked,
+                   a.started_at, s.captured_at, s.processed_at,
+                   s.vision_user_scope, s.vision_route_generation, s.vision_consent_generation
+            FROM screen_observations s JOIN activities a ON a.activity_id=s.activity_id
+            WHERE s.capture_id=? AND s.activity_id=? AND s.status='ready' AND s.realtime_eligible=1
+                AND s.unfiltered_desktop=? AND a.screen_locked=0
+        """, (row["visual_capture_id"], row["activity_id"], unfiltered)).fetchone()
+        if visual is None:
+            return None
+        started, captured, processed = (_time(visual[key]) for key in ("started_at", "captured_at", "processed_at"))
+        if (None in (started, captured, processed)
+                or not (started <= captured <= observed and captured <= processed <= published)):
+            return None
+        if unfiltered:
+            vision = _vision_binding(route_epoch)
+            if (vision is None or visual["vision_user_scope"] != self._scope
+                    or (visual["vision_route_generation"], visual["vision_consent_generation"]) != vision):
+                return None
+            return _scrub_visual_summary(visual, settings)
+        if not settings.observation_excluded_apps and not settings.observation_excluded_domains:
+            return cloud_screen_text(_scrub_visual_summary(visual, settings), summary=True)
+        return None
+
+    def _read_review_observation(self, at, privacy, marker):
+        reader = self._observation_reader
+        if type(reader) is not ObservationContextReader or not marker[0] or marker[2] is not False:
+            return _observation_view("permission_unavailable")
+        settings, route_epoch = privacy
+        with reader._snapshot(realtime=True) as db:
+            if db is None:
+                return _observation_view("no_data")
+            head = db.execute("""
+                SELECT activity_id, publication_cursor FROM realtime_observation_head
+                WHERE singleton=1 AND generation=? AND lock_epoch=? AND screen_locked=0 AND policy_generation=?
+            """, (marker[0], marker[1], settings.observation_generation)).fetchone()
+            if head is None:
+                return _observation_view("context_changed")
+            # Read the publication that was visible at this instant, including
+            # its later-recorded validity boundary. Never fall back to a prior row
+            # if this publication was invalidated.
+            row = db.execute("""
+                SELECT o.observation_id, o.activity_kind, o.state, NULL AS summary, o.reason_codes,
+                       o.context_revision, o.observed_at, o.published_at, o.valid_until, o.invalidated_at,
+                       o.scene_scoped, o.visual_capture_id, o.producer_generation, o.activity_id, o.screen_locked,
+                       a.activity_id AS owner_id, a.document_status, a.app_name
+                FROM effective_observations o LEFT JOIN activities a ON a.activity_id=o.activity_id
+                WHERE o.published_at<=? ORDER BY o.published_at DESC, o.observation_id DESC LIMIT 1
+            """, (_iso(at),)).fetchone()
+            if row is None:
+                return _observation_view("no_data")
+            observed, published = _time(row["observed_at"]), _time(row["published_at"])
+            if (row["producer_generation"] != marker[0] or row["screen_locked"] != 0
+                    or head["publication_cursor"] is None or row["observation_id"] > head["publication_cursor"]
+                    or observed is None or published is None or not observed <= published <= at
+                    or row["document_status"] == "private_window" or is_mochi_app(row["app_name"])):
+                return _observation_view("context_changed")
+            if marker[1]:
+                # Each lock begins a recorded Activity in the same transaction
+                # as the epoch change. Use its ordered ID, which survives wall
+                # clock corrections. A missing owner cannot prove continuity.
+                first, last = row["owner_id"], head["activity_id"]
+                if (first is None or last is None or not 0 <= last - first <= _LOCK_ACTIVITY_LIMIT
+                        or db.execute("""
+                            SELECT 1 FROM activities
+                            WHERE activity_id > ? AND activity_id <= ? AND screen_locked=1 LIMIT 1
+                        """, (first, last)).fetchone() is not None):
+                    return _observation_view("context_changed")
+            current, status = _current(row, at)
+            if current is None:
+                return _observation_view(status)
+            summary = self._review_scene_summary(db, row, observed, published, settings, route_epoch)
+            return _observation_view(status, current, summary=summary)
 
     def _admissions(self, db, runs, cutoff, now):
         if not self._table(db, "s2_admissions"):
@@ -617,9 +727,10 @@ class ThinkingReader:
                 "response": _choice(contact["response"], _RESPONSES) if contact else None,
                 "response_at": _iso(contact["response_at"]) if contact else None, "timer_started": timer_started}
 
-    def snapshot(self):
-        now = _iso(self._clock.wall_now())
-        cutoff = _iso(_time(now) - _WINDOW)
+    def snapshot(self, *, review_at=None):
+        now_at = _time(self._clock.wall_now())
+        now = _iso(now_at)
+        cutoff = _iso(now_at - _WINDOW)
         runs = self._trace._snapshot(cutoff)
         privacy = None
         try:
@@ -635,8 +746,43 @@ class ThinkingReader:
             latest, desktop, marker = self._latest_observation(privacy)
         except (OSError, sqlite3.Error, TypeError, ValueError, AttributeError):
             desktop, marker = self._desktop(), (None, 0, None)
-            latest = {"status": "no_data" if desktop == "active" else desktop, "observed_at": None,
-                      "state": None, "activity_kind": None, "summary": None}
+            latest = _observation_view("no_data" if desktop == "active" else desktop)
+
+        review = None
+        if review_at is not None:
+            at = _time(review_at)
+            if desktop != "active" or latest["status"] in {"paused", "permission_unavailable"}:
+                review = _observation_view(desktop if desktop != "active" else latest["status"])
+            elif at is None or not now_at - _WINDOW <= at <= now_at:
+                review = _observation_view("no_data")
+            elif privacy is None or marker[2] is not False:
+                review = _observation_view("permission_unavailable")
+            else:
+                try:
+                    review = self._read_review_observation(at, privacy, marker)
+                except (OSError, sqlite3.Error, TypeError, ValueError, IndexError):
+                    review = _observation_view("no_data")
+                # The Observation store and the scoped business store are
+                # separate. Fence both views again before returning a review.
+                try:
+                    after = self._marker()
+                    with closing(self._connect()) as check:
+                        check.execute("BEGIN")
+                        new_privacy = self._privacy(check)
+                    new_desktop = self._desktop()
+                    if after[2] is True:
+                        new_desktop = "locked"
+                    if new_desktop != "active" or after != marker or _privacy_key(new_privacy) != _privacy_key(privacy):
+                        if new_desktop != "active":
+                            status = new_desktop
+                        else:
+                            status = "paused" if new_privacy[0].observation_paused else "context_changed"
+                        latest = review = _observation_view(status)
+                        desktop, marker, privacy = new_desktop, after, new_privacy
+                except (OSError, sqlite3.Error, TypeError, ValueError, AttributeError):
+                    latest = review = _observation_view("permission_unavailable")
+                    marker, privacy = (None, 0, None), None
+
         generation = _generation(marker[0])
         policy_generation = privacy[0].observation_generation if privacy is not None else None
         for run in runs.values():
@@ -655,8 +801,11 @@ class ThinkingReader:
 
         token = _digest(repr((_privacy_key(privacy), marker, desktop)))
         ordered = sorted(runs.values(), key=lambda run: (run["woke_at"] or run["started_at"] or "", run["id"]))
-        return {"now": now, "desktop_status": desktop, "privacy_token": token, "runs": ordered[-_LIMIT:],
-                "observation": latest}
+        snapshot = {"now": now, "desktop_status": desktop, "privacy_token": token, "runs": ordered[-_LIMIT:],
+                    "observation": latest}
+        if review is not None:
+            snapshot["review_observation"] = review
+        return snapshot
 
 
 def _privacy_key(privacy):
@@ -698,7 +847,7 @@ def _apply_decision(run, decision, *, reply_outcome=None):
     result = results[-1] if results else {}
     next_check_at = _iso(decision.get("next_check_at"))
     effect_outcome = _choice(result.get("outcome"), _OUTCOMES)
-    outcome = _choice(decision.get("run_outcome"), _OUTCOMES) or reply_outcome or effect_outcome
+    outcome = _choice(decision.get("run_outcome"), _RUN_OUTCOMES) or reply_outcome or effect_outcome
     if run["stage"] in {"interrupted", "superseded"}:
         outcome = "interrupted"
     elif failure:

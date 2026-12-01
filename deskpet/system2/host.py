@@ -375,7 +375,9 @@ class System2Host:
         self._maintenance = None
         self._thinking = ThinkingDelivery(thinking, clock=self.clock) if thinking is not None else None
         self._jev = JevShadow(self._store, self.clock, self._jev_context, self._stopping,
-                              settings_provider=jev_settings_provider, client=jev_client, thinking=self._thinking)
+                              settings_provider=jev_settings_provider,
+                              mode_provider=lambda *, db: self.settings.read(db=db).jev_mode,
+                              finish_defer=self._finish_jev_defer, client=jev_client, thinking=self._thinking)
 
     @staticmethod
     def _event_id(value) -> str:
@@ -673,7 +675,7 @@ class System2Host:
             if semantic:
                 selection["recent_user_actions"] = recent_actions
         enabled = {key: value for key, value in settings.to_dict().items()
-                   if not key.startswith(("observation_", "document_")) and key != "input_mode"}
+                   if not key.startswith(("observation_", "document_")) and key not in {"input_mode", "jev_mode"}}
         return {"current_phase": phase, "items": items, "habits": habits, "enabled_settings": enabled, **selection}
 
     def _observation_privacy_marker(self):
@@ -687,13 +689,14 @@ class System2Host:
             locked = True
         return generation, epoch, locked
 
-    def _jev_context(self, admission, as_of):
+    def _jev_context(self, admission, as_of, *, active_gate):
         if self._background_suspended.is_set():
             return {"bypass": "background_suspended"}
         marker = self._observation_privacy_marker()
         if marker[2] is True:
             return {"bypass": "observation_unavailable"}
-        schedule = self.scheduler.jev_tick_context(as_of)
+        schedule = (self.scheduler.jev_tick_context(as_of, active_gate=True) if active_gate
+                    else self.scheduler.jev_tick_context(as_of))
         if "bypass" in schedule:
             return schedule
         settings, head = schedule["settings"], schedule["head"]
@@ -820,7 +823,7 @@ class System2Host:
             "display_capabilities": caps or {},
             "recent_decisions": [
                 {key: value for key, value in decision.items() if key not in _THINKING_DECISION_FIELDS}
-                for decision in self._store.decisions(6, background_only=True)
+                for decision in self._store.decisions(6, background_only=True, exclude_jev_defers=True)
             ] if admission.source == "user" or semantic_background_enabled() else [],
             "opportunity_id": schedule.get("opportunity_id"),
             "publication_cursor": schedule.get("publication_cursor"),
@@ -1140,6 +1143,20 @@ class System2Host:
         return {"text": "\n".join(part["text"] for part in parts), "status": status,
                 **({"actions": actions} if actions else {}), "parts": parts}
 
+    def _finish_jev_defer(self, admission, as_of, save_defer):
+        decision = self._decision(admission, as_of, (), EngineReply(""), None, {})
+        decision.update(action="jev_defer", reason_code="jev_defer", run_outcome="jev_deferred",
+                        explanation=tr("Jev 将本轮检查延后到下一个周期。", "Jev deferred this check to the next tick."),
+                        finished_at=timestamp(self.clock.wall_now()))
+
+        def before_finish(db):
+            return (not self._background_suspended.is_set()
+                    and not self.scheduler.jev_priority_pending(self.clock.wall_now(), db=db)
+                    and save_defer(db))
+
+        return self._store.finish(admission, decision, None, None, PROMPT_VERSION,
+                                  expected_state="running", before_finish=before_finish)
+
     def _finish(self, admission, engine_reply, failure, context, as_of, *, button_result=None, real_review=None):
         current = self._store.state(admission.admission_id)
         receipts = self._receipts(admission.admission_id)
@@ -1414,18 +1431,25 @@ class System2Host:
                     self._thinking, admission.admission_id, "claimed",
                     source="local" if proposal_buttons else admission.source, reasons=reasons,
                 )
+            mode = "off"
             try:
-                if (admission.source == "background" and background is not None and is_pure_tick(background[0])
-                        and hasattr(self.scheduler, "jev_tick_context")):
-                    self._jev.start(admission, as_of)
+                mode = self._jev.mode()
+                pure_tick = admission.source == "background" and is_pure_tick(admission.event)
+                if (pure_tick and hasattr(self.scheduler, "jev_tick_context")
+                        and (mode != "active" or hasattr(self.scheduler, "jev_priority_pending"))):
+                    if self._jev.start(admission, as_of, mode=mode):
+                        publish_thinking(self._thinking, admission.admission_id, "finished", action="jev_defer",
+                                         outcome="jev_deferred", reason_code="jev_defer")
+                        return True
                 else:
                     reason = ("user_event" if admission.source == "user" else
-                              "scheduler_unsupported" if is_pure_tick(admission.event) else "event_wake")
-                    self._jev.report(admission, "not_applicable", reason)
+                              "scheduler_unsupported" if pure_tick else "event_wake")
+                    self._jev.report(admission, "not_applicable", reason, mode=mode)
             except Exception as exc:
-                log.info("Jev shadow dispatch failed (%s)", type(exc).__name__)
-                self._jev.report(admission, "local_error", "local_error")
+                log.info("Jev dispatch failed (%s)", type(exc).__name__)
+                self._jev.report(admission, "local_error", "local_error", mode=mode)
             try:
+                as_of = self.clock.wall_now()
                 self._run(admission, as_of)
             except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
                 log.warning("System 2 admission could not run (%s)", type(exc).__name__)

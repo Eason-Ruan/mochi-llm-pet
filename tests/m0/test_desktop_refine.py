@@ -113,6 +113,10 @@ try:
     proactive = session.settings_panel._checkboxes["allow_proactive_movement"]
     proactive.setChecked(False)
     wait_for(lambda: not session.snapshot["settings"]["allow_proactive_movement"], "movement preference saved")
+    jev_mode = session.settings_panel._jev_mode
+    jev_mode.setCurrentIndex(jev_mode.findData("off"))
+    jev_mode.activated.emit(jev_mode.currentIndex())
+    wait_for(lambda: session.snapshot["settings"]["jev_mode"] == "off", "Jev mode saved")
     session.pet.apply_motion_intent("screen_edge", "wave")
     assert cat_position() == moved_home
 
@@ -160,6 +164,7 @@ try:
     assert (active()["id"], active()["planned_duration_s"]) == (phase_id, 780)
     assert session.snapshot["settings"]["default_focus_s"] == 780
     assert not session.snapshot["settings"]["allow_proactive_movement"]
+    assert session.snapshot["settings"]["jev_mode"] == "off"
     assert session.snapshot["tasks"][0]["draft"]["content"] == "提交实验记录"
     section("input")
     wait_for(editor, "reloaded chat")

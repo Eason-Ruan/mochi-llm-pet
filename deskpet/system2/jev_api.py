@@ -1,4 +1,4 @@
-"""Send opt-in shadow judgments only to TypeSafe's fixed HTTPS endpoint.
+"""Send opt-in Jev judgments only to TypeSafe's fixed HTTPS endpoint.
 
 Only typed results and bounded status metadata leave the client. Provider error
 bodies, credentials, and request payloads do not enter diagnostics.
@@ -15,9 +15,12 @@ import os
 import re
 import sys
 import time
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import httpx
+
+if TYPE_CHECKING:
+    from deskpet.settings import JevMode
 
 
 JEV_SYSTEM_ONE_URL = "https://api.typesafe.ai/v1/systemone"
@@ -62,8 +65,14 @@ class JevSettings:
         )
 
 
-def jev_shadow_requested() -> bool:
-    return os.environ.get("MOCHI_JEV_SHADOW") == "1"
+def effective_jev_mode(mode: JevMode | None = None) -> JevMode:
+    if mode is not None:
+        return mode
+    if os.environ.get("MOCHI_JEV_ACTIVE") == "1":
+        return "active"
+    if os.environ.get("MOCHI_JEV_SHADOW") == "1":
+        return "shadow"
+    return "off"
 
 
 def _mac_keychain_key() -> str | None:
@@ -77,8 +86,10 @@ def _mac_keychain_key() -> str | None:
         return None
 
 
-def load_jev_settings() -> JevSettings:
-    if not jev_shadow_requested():
+def load_jev_settings(*, enabled: bool | None = None) -> JevSettings:
+    if enabled is None:
+        enabled = effective_jev_mode() != "off"
+    if not enabled:
         return JevSettings()
     key = os.environ.get("JEV_API_KEY")
     model = os.environ.get("MOCHI_JEV_MODEL", DEFAULT_JEV_MODEL)
@@ -215,7 +226,7 @@ class JevClient:
         criteria: Mapping[str, str],
         send_permitted: Callable[[], bool] | None = None,
     ) -> JevResult:
-        """Make one bounded request from the shadow worker."""
+        """Make one bounded request."""
         start = time.monotonic()
         send_started_at = None
 

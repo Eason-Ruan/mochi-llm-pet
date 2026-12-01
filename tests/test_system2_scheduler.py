@@ -93,23 +93,39 @@ def desktop(tmp_path):
             app.tasks.close()
 
 
-def test_minute_tick_and_upgrade_from_a_persisted_two_minute_schedule(desktop):
+@pytest.mark.parametrize('persisted_interval', [None, 60, 120])
+def test_thirty_second_tick_on_fresh_and_persisted_schedules(desktop, persisted_interval):
     from deskpet.system2.scheduler import _stamp
 
     original = desktop.now
-    with desktop.scheduler._transaction() as db:
-        db.execute("UPDATE system2_schedule SET tick_at=? WHERE user_scope='default'",
-                   (_stamp(original + timedelta(seconds=120)),))
-    scheduler = Scheduler(desktop.tasks, clock=desktop.clock)
+    scheduler = desktop.scheduler
+    if persisted_interval is not None:
+        with scheduler._transaction() as db:
+            db.execute("UPDATE system2_schedule SET tick_at=? WHERE user_scope='default'",
+                       (_stamp(original + timedelta(seconds=persisted_interval)),))
+        scheduler = desktop.reopen_scheduler()
     for cycle in range(2):
-        desktop.clock.advance(59)
+        desktop.clock.advance(29)
         scheduler.poll()
         assert scheduler.pending_wakes() == ()
         desktop.clock.advance(1)
         scheduler.poll()
         event, = scheduler.pending_wakes()
-        assert (event.kind, event.at) == ('tick', original + timedelta(minutes=cycle + 1))
+        assert (event.kind, event.at) == ('tick', original + timedelta(seconds=30 * (cycle + 1)))
         scheduler.ack_wakes([event.event_id])
+
+
+def test_scope_review_stays_valid_for_sixty_seconds(desktop):
+    scheduler = desktop.scheduler
+    scheduler.schedule_scope_review('admission', trigger_ids=(), now=desktop.now)
+    desktop.clock.advance(59)
+    scheduler.poll()
+    assert {wake.scope_review_of for wake in scheduler.pending_wakes()} == {None, 'admission'}
+
+    desktop.clock.advance(1)
+    scheduler.poll()
+    tick, = scheduler.pending_wakes()
+    assert tick.kind == 'tick' and tick.scope_review_of is None
 
 
 @pytest.fixture

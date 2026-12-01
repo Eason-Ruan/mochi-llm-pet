@@ -22,13 +22,14 @@ from .prompt import split_prompt_enabled
 from .semantic_policy import semantic_background_enabled
 
 
-TICK_INTERVAL = timedelta(seconds=60)
+TICK_INTERVAL = timedelta(seconds=30)
 REMINDER_PRIORITY_HORIZON = timedelta(seconds=120)
 _DECISION_PURPOSES = {"focus_suggestion", "pet_presentation"}
 _OBSERVATION_CHANGES = {"activity_state", "activity_context", "lock_state"}
 _DEFER_LIMIT = timedelta(hours=1)
 _ACTIONABLE_WAKE_LIFETIME = timedelta(minutes=5)
 _WAKE_RETRY_DELAY = timedelta(seconds=5)
+_SCOPE_REVIEW_LIFETIME = timedelta(seconds=60)
 _SEMANTIC_WAKE_REASONS = {"phase_elapsed", "presentation_context_changed"}
 _PRESENTATION_LEASE = timedelta(seconds=45)
 _EARLY_REASONS = {"opportunity", "tool"}
@@ -231,7 +232,7 @@ class Scheduler:
             created = db.execute("INSERT OR IGNORE INTO system2_schedule(user_scope,tick_at,last_wall) VALUES (?,?,?)",
                                  (self.user_scope, _stamp(now + TICK_INTERVAL), _stamp(now))).rowcount
             if not created:
-                # An existing installation may still have a two-minute tick scheduled.
+                # Bring a persisted schedule forward if it exceeds the current interval.
                 db.execute("UPDATE system2_schedule SET tick_at=? WHERE user_scope=? AND tick_at>?",
                            (_stamp(now + TICK_INTERVAL), self.user_scope, _stamp(now + TICK_INTERVAL)))
             if created and self.user_scope == "default" and _table(db, "metadata"):
@@ -863,7 +864,7 @@ class Scheduler:
         with self._transaction(db) as tx:
             event_id = self._event_id("scope_review", admission_id)
             self._enqueue(tx, event_id=event_id, kind="tick", at=now, reason="tick",
-                          valid_until=now + TICK_INTERVAL)
+                          valid_until=now + _SCOPE_REVIEW_LIFETIME)
             tx.execute("INSERT OR IGNORE INTO system2_scope_reviews VALUES (?, ?, ?)",
                        (event_id, admission_id, json.dumps(list(dict.fromkeys(trigger_ids)))))
 
@@ -930,19 +931,22 @@ class Scheduler:
                     "current_phase": _phase(db), "current_status": head.current_status, "current": head.current,
                     "recent_contacts": self._recent_contacts(db, as_of) if semantic_background_enabled() else []}
 
-    def jev_tick_context(self, as_of: datetime) -> dict:
+    def jev_tick_context(self, as_of: datetime, *, active_gate: bool = False) -> dict:
         """Read the idle-review context without opening opportunities or consuming wakes."""
         if self._lock_state() is not False:
             return {"bypass": "observation_unavailable"}
         with self._transaction(write=False) as db:
             next_tick = _time(self._schedule(db)["tick_at"])
             phase = _phase(db)
-            if db.execute("""SELECT 1 FROM system2_wakes WHERE user_scope=? AND state='pending'
+            if active_gate:
+                if self.jev_priority_pending(as_of, db=db):
+                    return {"bypass": "priority_wake"}
+            elif db.execute("""SELECT 1 FROM system2_wakes WHERE user_scope=? AND state='pending'
                 AND at<=? AND (valid_until IS NULL OR valid_until>?) AND (kind!='tick' OR reason!='tick') LIMIT 1""",
-                          (self.user_scope, _stamp(max(as_of, next_tick)), _stamp(as_of))).fetchone():
+                            (self.user_scope, _stamp(max(as_of, next_tick)), _stamp(as_of))).fetchone():
                 return {"bypass": "priority_wake"}
             tasks = tuple(self._tasks(db))
-            if self._jev_deadline_near(tasks, phase, as_of, next_tick):
+            if not active_gate and self._jev_deadline_near(tasks, phase, as_of, next_tick):
                 return {"bypass": "deadline_near"}
             settings = self._settings(db)
             if settings.observation_paused:
@@ -973,6 +977,16 @@ class Scheduler:
         if self._lock_state() is not False:
             return {"bypass": "observation_unavailable"}
         return {**context, "head": self._read_bridge(as_of, settings).head}
+
+    def jev_priority_pending(self, as_of: datetime, *, db) -> bool:
+        """Check for an independently scheduled wake before the next periodic tick."""
+        next_tick = _time(self._schedule(db)["tick_at"])
+        settings = self._settings(db)
+        rows = db.execute(self._WAKE_VIEW + """WHERE w.user_scope=? AND w.state='pending' AND w.at<=?
+            AND (w.kind!='tick' OR w.reason!='tick' OR review.event_id IS NOT NULL)""",
+                          (self.user_scope, _stamp(max(as_of, next_tick))))
+        return any((not row["scope_review_of"] or split_prompt_enabled())
+                   and self._wake_live(db, row, max(as_of, _time(row["at"])), settings) for row in rows)
 
     def _jev_offer(self, db, offer):
         view = offer.model_dump(mode="json")
