@@ -1,6 +1,8 @@
 """Native macOS placement for the pet and its focus bubble."""
 from __future__ import annotations
 
+from functools import cache
+
 from PyQt6.QtCore import QPoint, QTimer, Qt
 from PyQt6.QtGui import QCursor, QGuiApplication, QWindow
 from PyQt6.QtWidgets import QApplication
@@ -14,6 +16,17 @@ def relative_anchor(point, source, target, width, height):
         offset(point.x() - source.left(), source.width() - width, target.width() - width),
         offset(point.y() - source.top(), source.height() - height, target.height() - height),
     )
+
+
+@cache
+def _focus_bubble_view_class():
+    from AppKit import NSView
+
+    class MochiFocusBubbleContentView(NSView):
+        def isFlipped(self):
+            return True
+
+    return MochiFocusBubbleContentView
 
 
 class MacFocusBubblePanel:
@@ -40,7 +53,11 @@ class MacFocusBubblePanel:
         self._panel.setCollectionBehavior_(pet_window.collectionBehavior())
         self._panel.setLevel_(pet_window.level())
 
-        self._host = QWindow.fromWinId(objc.pyobjc_id(self._panel.contentView()))
+        # Qt uses the foreign view's origin for screen coordinates, including AX frames.
+        # A flipped view keeps that origin at the top-left corner.
+        content_view = _focus_bubble_view_class().alloc().initWithFrame_(self._panel.contentView().bounds())
+        self._panel.setContentView_(content_view)
+        self._host = QWindow.fromWinId(objc.pyobjc_id(content_view))
         bubble.winId()
         bubble.windowHandle().setParent(self._host)
         bubble.move(0, 0)

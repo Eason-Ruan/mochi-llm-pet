@@ -1,4 +1,5 @@
 import os
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -95,3 +96,37 @@ def test_only_direct_focus_proposals_request_a_nonactivating_bubble(direct_focus
     assert options["preserve_foreground"] is direct_focus
     options["on_answer"](True)
     assert answers == [True]
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or os.environ.get("QT_QPA_PLATFORM") != "cocoa",
+                    reason="requires an explicitly selected native Cocoa GUI session")
+def test_focus_bubble_button_geometry_matches_cocoa_embedding(monkeypatch):
+    import objc
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QApplication, QPushButton
+
+    from deskpet.c_ui.refine_window import RefinePet
+
+    monkeypatch.setenv("QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM", "1")
+    app = QApplication.instance() or QApplication(["Mochi"])
+    pet = RefinePet(diagnostics=False)
+    pet.show()
+    try:
+        pet_view = objc.objc_object(c_void_p=int(pet.winId()))
+        for text in ("Start focusing?", "Start focusing?\nContinue working for 15 minutes."):
+            pet.show_bubble(text, on_answer=lambda _yes: None, preserve_foreground=True)
+            QTest.qWait(30)
+            bubble = pet.bubble
+            button = bubble.findChild(QPushButton, "refine-bubble-yes")
+            center = button.rect().center()
+            local = button.mapTo(bubble, center)
+            bubble_view = objc.objc_object(c_void_p=int(bubble.winId()))
+            in_bubble_window = bubble_view.convertPoint_toView_((local.x(), local.y()), None)
+            on_screen = bubble_view.window().convertPointToScreen_(in_bubble_window)
+            in_pet_window = pet_view.window().convertPointFromScreen_(on_screen)
+            on_pet_view = pet_view.convertPoint_fromView_(in_pet_window, None)
+            expected = pet.mapToGlobal(QPoint(round(on_pet_view.x), round(on_pet_view.y)))
+            assert button.mapToGlobal(center) == expected
+    finally:
+        pet.close()
+        app.processEvents()
