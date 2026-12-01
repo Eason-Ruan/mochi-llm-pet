@@ -274,6 +274,8 @@ try:
     assert session.prompt.text == proposal_args["display_text"]
     assert gateway.get_result("pet").outcome == "pending_display"
     assert session.snapshot.get("active_phase") is None
+    dismiss = session.pet.bubble.findChild(QPushButton, "refine-bubble-close")
+    assert dismiss is not None and dismiss.isVisible() and dismiss.text() == "×"
     reject = next(button for button in session.pet.bubble.findChildren(QPushButton) if button.text() == "拒绝")
     reject.click()
     wait(lambda: gateway.get_result("pet").outcome == "shown")

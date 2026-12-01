@@ -249,6 +249,7 @@ class _Bubble(QFrame):
             row.addStretch()
             if on_dismiss is not None:
                 close = _button(self, "refine-bubble-close", tr("关闭提示", "Dismiss prompt"), 29, 29)
+                close.setText("×")
                 close.clicked.connect(self._dismiss)
                 row.addWidget(close)
             layout.addLayout(row)
