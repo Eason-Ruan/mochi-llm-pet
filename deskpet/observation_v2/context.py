@@ -1203,47 +1203,74 @@ class ObservationContextReader:
                 """, (state, first, first, last)).fetchone()
             return count == last - first + 1 and not different and original == revision
 
-    def presentation_context_changed(self, first, last, *, revision, generation, now):
+    def presentation_context_changed(self, first, last, *, revision, generation, now,
+                                     allow_same_work_transition=False):
         """Read only local activity facts that could invalidate a queued presentation."""
         with self._snapshot(realtime=True) as db:
             if db is None:
                 return False
-            head = db.execute("""SELECT generation, publication_cursor, activity_id
-                FROM realtime_observation_head WHERE singleton=1""").fetchone()
-            if head is None or (head["generation"], head["publication_cursor"]) != (generation, last):
+            head = db.execute("SELECT * FROM realtime_observation_head WHERE singleton=1").fetchone()
+            if head is None:
                 return False
             original = db.execute("SELECT * FROM effective_observations WHERE observation_id=?", (first,)).fetchone()
             if original is None or (revision is not None and revision != original["context_revision"]):
                 return False
-            if _row_value(original, "scene_scoped") == 1 and db.execute("""
-                SELECT 1 FROM effective_observations WHERE observation_id>=? AND observation_id<?
-                AND scene_scoped=1 AND producer_generation=? AND invalidated_at IS NOT NULL LIMIT 1
-            """, (first, last, generation)).fetchone() is not None:
-                return True
             state = original["state"]
-            different = db.execute("""SELECT 1 FROM effective_observations
-                WHERE observation_id>? AND observation_id<=? AND state<>?
-                AND (state='away' OR (?<>'unknown' AND state<>'unknown')) LIMIT 1""",
-                (first, last, state, state)).fetchone()
-            if different is not None:
-                return True
+            activity_id = _row_value(original, "activity_id")
+            foreground = _row_value(original, "foreground_key")
+            bound_work = (allow_same_work_transition and revision is not None and activity_id is not None
+                          and foreground and _row_value(original, "screen_locked") == 0
+                          and _row_value(original, "scene_scoped") == 1
+                          and _row_value(original, "producer_generation") == generation
+                          and original["activity_kind"] == "work" and state in {"working", "available"})
+            if bound_work:
+                # Check every publication, including detours between model/GUI reads.
+                # A new publication may have committed since the caller sampled the head.
+                latest = head["publication_cursor"]
+                if (head["generation"] != generation or latest is None or latest < last
+                        or head["activity_id"] != activity_id or _row_value(head, "screen_locked") != 0):
+                    return True
+                count = db.execute("""SELECT count(*) FROM effective_observations
+                    WHERE observation_id BETWEEN ? AND ? AND producer_generation=? AND activity_id=?
+                    AND foreground_key=? AND screen_locked=0 AND scene_scoped=1 AND invalidated_at IS NULL
+                    AND activity_kind='work' AND state IN ('working','available','unknown')""",
+                    (first, latest, generation, activity_id, foreground)).fetchone()[0]
+                if count != latest - first + 1:
+                    return True
+            else:
+                if (head["generation"], head["publication_cursor"]) != (generation, last) or first >= last:
+                    return False
+                if _row_value(original, "scene_scoped") == 1 and db.execute("""
+                    SELECT 1 FROM effective_observations WHERE observation_id>=? AND observation_id<?
+                    AND scene_scoped=1 AND producer_generation=? AND invalidated_at IS NOT NULL LIMIT 1
+                """, (first, last, generation)).fetchone() is not None:
+                    return True
+                if db.execute("""SELECT 1 FROM effective_observations
+                    WHERE observation_id>? AND observation_id<=? AND state<>?
+                    AND (state='away' OR (?<>'unknown' AND state<>'unknown')) LIMIT 1""",
+                    (first, last, state, state)).fetchone() is not None:
+                    return True
             activity_id = head["activity_id"]
             if activity_id is None or not _columns(db, "screen_observations"):
                 return False
             original_at = datetime.fromisoformat(original["observed_at"])
             if not original_at <= now:
                 return False
+            since = original_at if bound_work else max(original_at, now - _GAP)
             meeting = db.execute("""SELECT screen_kind FROM screen_observations
                 WHERE activity_id=? AND captured_at>? AND captured_at<=? AND processed_at<=?
-                AND status='ready' AND realtime_eligible=1 ORDER BY captured_at DESC LIMIT 1""",
-                (activity_id, _timestamp(max(original_at, now - _GAP)), _timestamp(now), _timestamp(now))).fetchone()
+                AND status='ready' AND realtime_eligible=1 AND (NOT ? OR screen_kind='meeting')
+                ORDER BY captured_at DESC LIMIT 1""",
+                (activity_id, _timestamp(since), _timestamp(now), _timestamp(now), bool(bound_work))).fetchone()
             if meeting is None or meeting[0] != "meeting":
                 return False
             # A meeting already visible to the model is part of its decision.
             previous = db.execute("""SELECT screen_kind FROM screen_observations
                 WHERE captured_at>? AND captured_at<=? AND processed_at<=?
-                AND status='ready' AND realtime_eligible=1 ORDER BY captured_at DESC LIMIT 1""",
-                (_timestamp(original_at - _GAP), _timestamp(original_at), _timestamp(original_at))).fetchone()
+                AND status='ready' AND realtime_eligible=1 AND (NOT ? OR activity_id=?)
+                ORDER BY captured_at DESC LIMIT 1""",
+                (_timestamp(original_at - _GAP), _timestamp(original_at), _timestamp(original_at),
+                 bool(bound_work), activity_id)).fetchone()
             return previous is None or previous[0] != "meeting"
 
     def read_realtime_head(

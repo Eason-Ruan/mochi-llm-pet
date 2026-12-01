@@ -122,6 +122,7 @@ class ObservationStore(ActivityStore):
                 self._add_columns("effective_observations", {
                     "foreground_key": "TEXT", "producer_generation": "TEXT", "screen_locked": "INTEGER",
                     "scene_scoped": "INTEGER NOT NULL DEFAULT 0", "visual_capture_id": "TEXT",
+                    "activity_id": "INTEGER",
                 })
                 self.connection.execute("""
                     CREATE TABLE IF NOT EXISTS realtime_observation_head (
@@ -375,9 +376,9 @@ class ObservationStore(ActivityStore):
 
     def _record_publication_evidence(self, cursor: int, observation: Observation) -> None:
         # Correlate a pending decision with the exact sample it received. Keep
-        # only an opaque local foreground fingerprint and the sampled lock flag.
+        # only a local Activity ID, opaque foreground fingerprint, and sampled lock flag.
         row = self.connection.execute("""
-            SELECT h.generation, h.app_name, h.screen_locked, h.sampled_at, a.domain, a.document_status
+            SELECT h.generation, h.activity_id, h.app_name, h.screen_locked, h.sampled_at, a.domain, a.document_status
             FROM realtime_observation_head h LEFT JOIN activities a ON a.activity_id=h.activity_id
             WHERE h.singleton=1
         """).fetchone()
@@ -395,11 +396,11 @@ class ObservationStore(ActivityStore):
             coverage_until = _timestamp(sampled_at + timedelta(seconds=3 * self._poll_interval_s))
         self.connection.execute("""
             UPDATE effective_observations
-            SET producer_generation=?, foreground_key=?, screen_locked=?, scene_scoped=?, visual_capture_id=?,
+            SET producer_generation=?, foreground_key=?, screen_locked=?, scene_scoped=?, visual_capture_id=?, activity_id=?,
                 valid_until=coalesce(?, valid_until)
             WHERE observation_id=?
         """, (row["generation"], key, row["screen_locked"], scene_scoped, observation.visual_capture_id,
-              coverage_until, cursor))
+              row["activity_id"], coverage_until, cursor))
 
     def counts(self) -> dict:
         activities = self.connection.execute("SELECT count(*) FROM activities").fetchone()[0]

@@ -727,6 +727,15 @@ class System2ToolExecutor:
             return f"phase:{phase.id}"
         return None
 
+    def _next_focus_bubble(self, db, proposal, channel, level):
+        if (channel != "pet_card" or level != "actionable" or proposal.function != "phase.start"
+                or proposal.args.get("kind", "focus") != "focus" or proposal.args.get("previous_phase_id")):
+            return False
+        phase = self.phases.current_phase_in_transaction(db)
+        ref = self._elapsed_focus_ref(phase)
+        return bool(ref and proposal.expected_versions.get(ref) == phase.version
+                    and self.scheduler.focus_elapsed_naturally(phase.id, phase.version, db=db))
+
     def _proposal_is_stale(self, db, proposal):
         if proposal.function == "phase.start":
             active = self.phases.current_phase_in_transaction(db)
@@ -903,7 +912,8 @@ class System2ToolExecutor:
         previous = proposals.delivery(db, scope, delivery_id)
         if previous and previous["state"] != "revoked":
             return delivery_id, None
-        options = {"recheck_key": delivery_id} if semantic else {}
+        options = {"recheck_key": delivery_id,
+                   "allow_same_work_transition": self._next_focus_bubble(db, proposal, channel, level)} if semantic else {}
         if not self.scheduler.authorize_proposal(**bounds, now=now, db=db, **options):
             return None, "STALE_CONTEXT"
         route_binding = self._proposal_route_binding(db) if semantic else None
@@ -1056,6 +1066,8 @@ class System2ToolExecutor:
             opportunity_id=row["opportunity_id"], delivery_id=row["delivery_id"],
             context_revision=row["context_revision"] or None, context_valid_until=_when(row["valid_until"]),
             observation_cursor=row["observation_cursor"], observation_generation=row["observation_generation"],
+            allow_same_work_transition=(row["route_binding"] is not None
+                                        and self._next_focus_bubble(db, proposal, row["channel"], row["interruption_level"])),
             now=now, db=db,
         ):
             return None

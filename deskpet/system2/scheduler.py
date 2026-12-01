@@ -623,6 +623,13 @@ class Scheduler:
                           valid_until=valid_until)
             tx.execute("INSERT OR IGNORE INTO system2_phase_wakes VALUES (?,?)", (event_id, json.dumps(details)))
 
+    def focus_elapsed_naturally(self, phase_id: str, phase_version: int, *, db) -> bool:
+        event_id = self._event_id("phase_elapsed", phase_id, phase_version)
+        return db.execute("""SELECT 1 FROM system2_phase_wakes WHERE event_id=?
+            AND json_extract(details, '$.phase_kind')='focus'
+            AND json_extract(details, '$.transition_reason')='natural_elapsed'
+            AND json_extract(details, '$.successor') IS NULL""", (event_id,)).fetchone() is not None
+
     def on_focus_released(self, phase_id: str, phase_version: int, *, db) -> None:
         """Wake eligible reminders in the same transaction that releases focus."""
         now = self.clock.wall_now()
@@ -1127,15 +1134,18 @@ class Scheduler:
                 (self.user_scope, SYSTEM2)).fetchone()
         return json.dumps(tuple(row) if row is not None else None)
 
-    def _material_change(self, head, now, revision, cursor, generation) -> bool:
-        if (head.current is None or not generation or head.producer_generation != generation
-                or cursor is None or head.publication_cursor is None or cursor >= head.publication_cursor):
+    def _material_change(self, head, now, revision, cursor, generation, *, allow_same_work_transition) -> bool:
+        if (head.current is None or not generation or head.producer_generation != generation or cursor is None
+                or head.publication_cursor is None or cursor > head.publication_cursor):
+            return False
+        if not allow_same_work_transition and cursor == head.publication_cursor:
             return False
         check = getattr(self.observation, "presentation_context_changed", None)
         if check is None:
             return False
+        options = {"allow_same_work_transition": True} if allow_same_work_transition else {}
         try:
-            return check(cursor, head.publication_cursor, revision=revision, generation=generation, now=now)
+            return check(cursor, head.publication_cursor, revision=revision, generation=generation, now=now, **options)
         except (sqlite3.Error, OSError, ValueError):
             return False
 
@@ -1163,7 +1173,7 @@ class Scheduler:
 
     def _presentation_error(self, db, *, now, presentation_kind, channel, context_revision,
                             observation_cursor, observation_generation, context_valid_until,
-                            recheck_key, capture, task=None, head=None):
+                            recheck_key, capture, task=None, head=None, allow_same_work_transition=False):
         if context_valid_until is not None and now >= context_valid_until:
             return "EXPIRED_REQUEST"
         settings = self._settings(db)
@@ -1205,7 +1215,8 @@ class Scheduler:
             or (head.publication_cursor is not None and head.publication_cursor < observation_cursor)
         ):
             return "STALE_CONTEXT"
-        if self._material_change(head, now, context_revision, observation_cursor, observation_generation):
+        if self._material_change(head, now, context_revision, observation_cursor, observation_generation,
+                                 allow_same_work_transition=allow_same_work_transition):
             self._context_recheck(db, presentation_kind=presentation_kind, task=task,
                                   cursor=head.publication_cursor, generation=head.producer_generation, now=now,
                                   previous=previous)
@@ -1220,23 +1231,25 @@ class Scheduler:
 
     def presentation_permit(self, *, now, presentation_kind, channel="qt", db=None, context_revision=None,
                             observation_cursor=None, observation_generation=None, context_valid_until=None,
-                            recheck_key=None, capture=False) -> bool:
+                            recheck_key=None, capture=False, allow_same_work_transition=False) -> bool:
         with self._transaction(db) as tx:
             return self._presentation_error(
                 tx, now=now, presentation_kind=presentation_kind, channel=channel, context_revision=context_revision,
                 observation_cursor=observation_cursor, observation_generation=observation_generation,
                 context_valid_until=context_valid_until, recheck_key=recheck_key, capture=capture,
+                allow_same_work_transition=allow_same_work_transition,
             ) is None
 
     def authorize_proposal(self, *, context_revision: int | None, now: datetime, db=None,
                            context_valid_until=None, observation_cursor=None, observation_generation=None,
-                           recheck_key=None) -> bool:
+                           recheck_key=None, allow_same_work_transition=False) -> bool:
         with self._transaction(db) as tx:
             if semantic_background_enabled():
                 return self._settings(tx).auto_adjust and self.presentation_permit(
                     now=now, presentation_kind="proposal", context_revision=context_revision,
                     context_valid_until=context_valid_until, observation_cursor=observation_cursor,
                     observation_generation=observation_generation, recheck_key=recheck_key, capture=True, db=tx,
+                    allow_same_work_transition=allow_same_work_transition,
                 )
             head = self._sync(tx, now)
             if (head.current_status != "fresh" or not head.current or head.current.state not in {"working", "available"}
@@ -1275,13 +1288,14 @@ class Scheduler:
 
     def proposal_permit(self, *, opportunity_id: str, delivery_id: str, context_revision: int,
                         context_valid_until: datetime, now: datetime, db=None,
-                        observation_cursor=None, observation_generation=None) -> bool:
+                        observation_cursor=None, observation_generation=None, allow_same_work_transition=False) -> bool:
         with self._transaction(db) as tx:
             if semantic_background_enabled():
                 return self._settings(tx).auto_adjust and self.presentation_permit(
                     now=now, presentation_kind="proposal", context_revision=context_revision,
                     context_valid_until=context_valid_until, observation_cursor=observation_cursor,
                     observation_generation=observation_generation, recheck_key=delivery_id, db=tx,
+                    allow_same_work_transition=allow_same_work_transition,
                 )
             if not opportunity_id:
                 return self.authorize_proposal(

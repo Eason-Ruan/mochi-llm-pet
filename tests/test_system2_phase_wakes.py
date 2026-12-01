@@ -12,10 +12,11 @@ from deskpet.c_ui.desktop_system2 import DesktopSystem2
 from deskpet.contracts import TaskCommand
 from deskpet.mocks.clock import FakeClock
 from deskpet.mocks.delivery import FakeDeliveryPort
-from deskpet.observation_v2.activity import Activity, ActivitySample
+from deskpet.observation_v2.activity import Activity, ActivityRecorder, ActivitySample
 from deskpet.observation_v2.context import ObservationContextReader
 from deskpet.observation_v2.pipeline import ObservationStore
 from deskpet.observation_v2.state import Observation
+from deskpet.observation_v2.vision import ScreenObservation
 from deskpet.settings import HabitBehavior, SettingsStore
 from deskpet.system2.host import System2Host
 from deskpet.system2.protocol import EngineReply
@@ -137,6 +138,202 @@ def offer_fresh_focus(invoke):
         "function": "phase.start", "args": {"kind": "focus", "planned_duration_s": 900},
         "display_text": "开启一段新的专注？",
     })
+
+
+def work_publications(env, store):
+    def record(sample, activity, _boundary, switched):
+        if switched:
+            store._invalidate_current(sample.observed_at)
+        if sample.screen_locked:
+            store._record_live_departure("locked")
+        store._record_live_sample(sample.observed_at, sample.monotonic_s, sample=sample, activity=activity)
+
+    recorder = ActivityRecorder(store, on_sample_write=record)
+    revision = 0
+
+    def publish(state=None, *, kind="work", window=1, locked=False, invalidate=False, screen=None):
+        nonlocal revision
+        env.clock.advance(1)
+        at = env.clock.wall_now()
+        mono = env.clock.monotonic_now()
+        recorder.observe(ActivitySample(at, mono, app_name="Editor", window_id=window, screen_locked=locked))
+        if screen is not None:
+            store.save_screen(ScreenObservation(
+                f"screen:{revision}", recorder.current_activity.activity_id, at, "ready", "fixture", screen, None, None,
+            ), processed_at=at)
+        if state is not None:
+            revision += 1
+            store.save_observation(
+                Observation(kind, state, None, (), at, None, revision), published_at=at, monotonic_s=mono,
+                invalidate_previous=invalidate,
+            )
+
+    return publish
+
+
+def offer_next_round(invoke, *, kind="focus", level="actionable", predecessor=None):
+    args = {"kind": kind, "planned_duration_s": 900}
+    if predecessor is not None:
+        args.update(previous_phase_id=predecessor.id, expected_previous_version=predecessor.version)
+    return invoke("proposal.offer", "next-round", {
+        "function": "phase.start", "args": args,
+        "display_text": "开启下一段？", "presentation": {"level": level, "channel": "pet_card", "sound": False},
+    })
+
+
+def test_next_focus_bubble_survives_working_and_available_in_the_same_activity(desktop):
+    runtime, env, engine, store = desktop
+    elapsed = elapsed_focus(env, "previous-round")
+    publish_work = work_publications(env, store)
+    publish_work("working")
+    assert runtime.host.pump()  # The first elapsed wake left the decision open.
+    runtime.scheduler.schedule_recheck(purpose="focus_suggestion", run_at=env.clock.wall_now() + timedelta(seconds=1))
+    publish_work("working")
+    runtime.scheduler.poll()
+    offers = []
+
+    def offer(turn, invoke):
+        assert "focus_suggestion" in turn["event"]["trigger_reasons"]
+        for state in ("unknown", "available", "available", "working"):
+            publish_work(state)
+        offers.append(offer_next_round(invoke))
+
+    engine.action = offer
+    assert runtime.host.pump()
+    offered, = offers
+    assert offered["status"] == "pending" and "error_code" not in offered, offered
+    queued, = runtime.gateway.pending_presentations()
+    delivery = queued["delivery_id"]
+    generation = queued["presentation_generation"]
+    publish_work("available")
+    assert runtime.gateway.permit_presentation(delivery, generation=generation)
+    publish_work("working")
+    assert runtime.gateway.validate_presentation(delivery, generation=generation)
+    assert runtime.gateway.ack_presentation(delivery, displayed=True, generation=generation)
+    assert env.sessions.current_phase() == elapsed
+    assert not runtime.scheduler.pending_wakes()
+
+
+@pytest.mark.parametrize("when", ["admission", "permit", "paint"])
+@pytest.mark.parametrize("detour", ["away", "non_work", "window", "lock", "scene", "meeting", "legacy"])
+def test_next_focus_bubble_rechecks_intervening_departures(desktop, when, detour):
+    runtime, env, engine, store = desktop
+    elapsed_focus(env, "previous-round")
+    publish_work = work_publications(env, store)
+    publish_work("working")
+    if detour == "legacy":
+        with store.connection:
+            store.connection.execute("UPDATE effective_observations SET activity_id=NULL")
+    offers = []
+
+    def depart_and_return():
+        if detour == "away":
+            publish_work("away")
+        elif detour == "non_work":
+            publish_work("working", kind="leisure")
+        elif detour == "window":
+            publish_work(window=2)
+            publish_work(window=1)
+        elif detour == "lock":
+            publish_work(locked=True)
+            publish_work(locked=False)
+        elif detour == "scene":
+            publish_work("working", invalidate=True)
+        elif detour == "meeting":
+            publish_work("working", screen="meeting")
+            publish_work("working", screen="document")
+        elif detour == "legacy":
+            publish_work("available")
+        publish_work("working")
+
+    def offer(_turn, invoke):
+        if when == "admission":
+            depart_and_return()
+        offers.append(offer_next_round(invoke))
+
+    engine.action = offer
+    assert runtime.host.pump()
+    offered, = offers
+    assert offered["status"] == "pending", offered
+    if when == "admission":
+        assert offered["error_code"] == "STALE_CONTEXT", offered
+    else:
+        queued, = runtime.gateway.pending_presentations()
+        delivery = queued["delivery_id"]
+        if when == "permit":
+            depart_and_return()
+            assert runtime.gateway.permit_presentation(delivery) is None
+        else:
+            assert runtime.gateway.permit_presentation(delivery)
+            depart_and_return()
+            assert not runtime.gateway.validate_presentation(delivery)
+            assert runtime.gateway.ack_presentation(delivery, displayed=False)
+    assert not runtime.gateway.pending_presentations()
+
+
+@pytest.mark.parametrize(("kind", "level"), [("short_break", "actionable"), ("focus", "enhanced")])
+def test_same_work_transition_does_not_authorize_other_proposal_bubbles(desktop, kind, level):
+    runtime, env, engine, store = desktop
+    elapsed = elapsed_focus(env, "previous-round")
+    publish_work = work_publications(env, store)
+    publish_work("working")
+    offers = []
+
+    def offer(_turn, invoke):
+        publish_work("available")
+        publish_work("working")
+        offers.append(offer_next_round(invoke, kind=kind, level=level,
+                                       predecessor=elapsed if kind == "short_break" else None))
+
+    engine.action = offer
+    assert runtime.host.pump()
+    offered, = offers
+    assert offered["status"] == "pending" and offered["error_code"] == "STALE_CONTEXT", offered
+    assert not runtime.gateway.pending_presentations()
+
+
+def test_next_focus_bubble_after_sleep_elapsed_has_the_normal_presentation_guard(desktop):
+    runtime, env, engine, store = desktop
+    start(env, "previous-round", planned_duration_s=20)
+    env.clock.advance(20)
+    env.sessions.record_sleep()
+    assert env.sessions.current_phase().state == "elapsed"
+    publish_work = work_publications(env, store)
+    publish_work("working")
+    offers = []
+
+    def offer(turn, invoke):
+        elapsed, = turn["event"]["phase_elapsed"]
+        assert elapsed["transition_reason"] == "elapsed_before_sleep"
+        publish_work("available")
+        publish_work("working")
+        offers.append(offer_next_round(invoke))
+
+    engine.action = offer
+    assert runtime.host.pump()
+    offered, = offers
+    assert offered["status"] == "pending" and offered["error_code"] == "STALE_CONTEXT", offered
+
+
+@pytest.mark.parametrize("invalidate", [False, True])
+def test_next_focus_bubble_rechecks_a_publication_committed_during_permit(desktop, monkeypatch, invalidate):
+    runtime, env, engine, store = desktop
+    elapsed_focus(env, "previous-round")
+    publish_work = work_publications(env, store)
+    publish_work("working")
+    engine.action = lambda turn, invoke: offer_next_round(invoke)
+    assert runtime.host.pump()
+    queued, = runtime.gateway.pending_presentations()
+    reader = env.observation_context_reader
+    read = reader.read_realtime_bridge
+
+    def race(*args, **kwargs):
+        before = read(*args, **kwargs)
+        publish_work("available", invalidate=invalidate)
+        return before
+
+    monkeypatch.setattr(reader, "read_realtime_bridge", race)
+    assert bool(runtime.gateway.permit_presentation(queued["delivery_id"])) is not invalidate
 
 
 def test_background_proposal_starts_fresh_focus_after_elapsed_focus_on_acceptance(desktop):
