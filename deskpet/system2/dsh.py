@@ -31,12 +31,13 @@ from deskpet.settings import SettingsStore
 
 from .admission import chat_history_generation
 from .bailian import BailianTurn
-from .dsh_projection import observed_document_names, project_input, project_tool_result
+from .dsh_projection import observation_read_coverage, observed_document_names, project_input, project_tool_result
 from .gateway import ModelGateway, SendPolicy
 from .prompt import (
     PROMPT_CORE, PROMPT_SECTIONS, PROMPT_VERSION, SPLIT_PROMPT_VERSION, SYSTEM_PROMPT,
     PromptSelection, output_language_instruction, select_prompt,
 )
+from .protocol import THINKING_TOOL_ERRORS, THINKING_TOOL_OUTCOMES, ThinkingDelivery, publish_thinking
 from .semantic_policy import semantic_background_enabled, text_sharing_allowed
 from .tool_schema import READ_TOOLS, canonical_tool_name, legacy_context_tool_schema
 
@@ -49,6 +50,7 @@ _CHAT_HISTORY_TEXT_LIMIT = 1200
 _CHAT_HISTORY_MAX_BYTES = 65536
 _CHAT_OWNER_FILE = ".mochi-chat-owner"
 _PROFILE_DIRECTORY = re.compile(r"[0-9a-f]{32}\Z")
+_TOOL_STATUSES = {"applied", "accepted", "pending", "duplicate", "rejected", "timeout", "failed"}
 _LOG = logging.getLogger(__name__)
 
 
@@ -89,6 +91,11 @@ class _ActiveTurn:
     source: str
     is_scope_current: Callable[[], bool] | None = None
     host_projected_timing_context: bool = False
+    thinking: Callable[..., None] | None = None
+    worker_generation: str | None = None
+    request_id: str | None = None
+    initial_observation: dict | None = None
+    observation_status: str | None = None
     model_requests: int = 0
     native_turn: int | None = None
     bailian: BailianTurn = field(default_factory=BailianTurn)
@@ -98,6 +105,25 @@ class _ActiveTurn:
             raise CloudRouteError("System 2 turn authorization expired")
         if self.is_scope_current is not None and not self.is_scope_current():
             raise CloudRouteError("System 2 requires a new prompt admission")
+
+    def progress(self, stage: str, **fields):
+        publish_thinking(self.thinking, self.admission_id, stage, worker_generation=self.worker_generation,
+                         request_id=self.request_id, **fields)
+
+
+def _initial_observation(context: dict, turn) -> dict | None:
+    current = context.get("current")
+    if not isinstance(current, dict) or not isinstance(current.get("observed_at"), str):
+        return None
+    publication = getattr(turn, "observation_publication", None)
+    producer, cursor = publication if isinstance(publication, tuple) and len(publication) == 2 else (None, None)
+    marker = getattr(turn, "observation_privacy_marker", None)
+    return {key: current.get(key) for key in ("observed_at", "activity_kind", "state")} | {
+        "producer_generation": producer,
+        "cursor": cursor,
+        "policy_generation": getattr(turn, "observation_generation", None),
+        "lock_epoch": marker[1] if isinstance(marker, tuple) and len(marker) > 1 else None,
+    }
 
 
 class _Runtime:
@@ -129,6 +155,7 @@ class _Runtime:
         self._closed = False
         self._registered = frozenset(tool["name"] for tool in tools)
         self._worker: SDKWorker | None = None
+        self._worker_generation = secrets.token_hex(16)
         self.gateway = ModelGateway(
             policy, tool_names=self._registered, invoke=self._invoke, credential=credential,
             admit_request=self._admit_request, check_active=lambda: self._check_active().bailian,
@@ -175,12 +202,30 @@ class _Runtime:
         active.check()
         return active
 
-    def _admit_request(self, tools: frozenset[str]) -> None:
+    def _admit_request(self, tools: frozenset[str]) -> Callable[[], None] | None:
         with self._step_lock:
             active = self._check_active()
             if not tools <= active.allowed or active.model_requests >= _MAX_MODEL_STEPS:
                 raise CloudRouteError("System 2 tool or step exceeds the active admission")
             active.model_requests += 1
+            step = active.model_requests
+        if active.thinking is None:
+            return None
+
+        def on_send():
+            if self._active is not active or self._closed:
+                return
+            if step == 1:
+                active.progress("observation_bound", initial_observation=active.initial_observation,
+                                observation_status=active.observation_status)
+            active.progress("model_requested", step=step)
+
+        return on_send
+
+    def _worker_progress(self, active: _ActiveTurn, frame: dict):
+        with self._step_lock:
+            if self._active is active and not self._closed and active.model_requests == 0 and frame["stage"] == "preparing":
+                active.progress("preparing")
 
     def _invoke(self, request: dict) -> dict:
         with self._step_lock:
@@ -202,22 +247,47 @@ class _Runtime:
         if not self.policy.probe and function not in READ_TOOLS:
             options["check_model_policy"] = self.policy.check
         args = request["args"]
-        value = active.call_tool(request["name"], request["callId"], args, **options)
-        self.policy.check()
-        self._check_active()
-        if not isinstance(value, dict):
-            raise CloudRouteError("System 2 tool returned invalid data")
-        sources = ()
-        if function == "context.read" and (active.source == "background" or args.get("include_document_source") is True):
-            sources = self._document_sources
-        projected = project_tool_result(
-            request["name"], value, share=self._share, document_sources=sources,
-            args=args, include_aggregates=self._selection is not None,
-            host_projected_timing_context=active.host_projected_timing_context,
+        progress = None
+        if active.thinking is not None:
+            call_key = sha256(request["callId"].encode("utf-8", "surrogatepass")).hexdigest()[:32]
+            progress = {"tool": function, "step": native_step, "call_key": call_key}
+            active.progress("tool_started", **progress, status="running")
+        value = projected = None
+        try:
+            value = active.call_tool(request["name"], request["callId"], args, **options)
+            self.policy.check()
+            self._check_active()
+            if not isinstance(value, dict):
+                raise CloudRouteError("System 2 tool returned invalid data")
+            sources = ()
+            if function == "context.read" and (active.source == "background" or args.get("include_document_source") is True):
+                sources = self._document_sources
+            projected = project_tool_result(
+                request["name"], value, share=self._share, document_sources=sources,
+                args=args, include_aggregates=self._selection is not None,
+                host_projected_timing_context=active.host_projected_timing_context,
+            )
+            if sources and active.source == "user" and observed_document_names(projected):
+                self.document_disclosed = True
+            return projected
+        finally:
+            if progress is not None and self._active is active and not self._closed:
+                self._tool_progress(active, progress, value, projected, historical=bool(args.get("as_of")))
+
+    def _tool_progress(self, active, progress, value, projected, *, historical):
+        value = value if isinstance(value, dict) else {}
+        status, error, outcome = (value.get(key) for key in ("status", "error_code", "outcome"))
+        if progress["tool"] == "context.read" and status == "applied":
+            if projected is None:
+                status = "failed"
+            else:
+                progress["observation_read"] = observation_read_coverage(projected, historical=historical)
+        active.progress(
+            "tool_finished", **progress,
+            status=status if isinstance(status, str) and status in _TOOL_STATUSES else "failed",
+            error_code=error if isinstance(error, str) and error in THINKING_TOOL_ERRORS else None,
+            outcome=outcome if isinstance(outcome, str) and outcome in THINKING_TOOL_OUTCOMES else None,
         )
-        if sources and active.source == "user" and observed_document_names(projected):
-            self.document_disclosed = True
-        return projected
 
     def _control(self, action: str, payload: dict) -> None:
         with httpx.Client(trust_env=False, follow_redirects=False, timeout=4.0) as client:
@@ -250,9 +320,17 @@ class _Runtime:
         allowed = self._registered if grants is None else self._registered.intersection(
             name.replace(".", "_") for name in grants
         )
-        self._active = _ActiveTurn(
+        thinking = getattr(turn, "thinking", None)
+        owned_delivery = None
+        if thinking is not None and not isinstance(thinking, ThinkingDelivery):
+            owned_delivery = thinking = ThinkingDelivery(thinking)
+        active = self._active = _ActiveTurn(
             turn.admission_id, call_tool, allowed, getattr(turn, "expires_at", None),
             turn.source, getattr(turn, "is_scope_current", None), host_projected_timing_context,
+            thinking=thinking, worker_generation=self._worker_generation,
+            request_id=secrets.token_hex(16) if thinking is not None else None,
+            initial_observation=_initial_observation(context["context"], turn) if thinking is not None else None,
+            observation_status=context["context"].get("current_status"),
         )
         self.gateway.last_failure = None
         try:
@@ -267,9 +345,13 @@ class _Runtime:
                 raise CloudRouteError("System 2 runtime was closed")
             self.policy.check()
             timeout = max(10.0, _MAX_MODEL_STEPS * self.policy.snapshot.route.timeout_s + _INIT_TIMEOUT)
-            reply = worker.request(
-                {"kind": "run", "text": text}, timeout=timeout, expected="result", cancelled=self._closing,
-            )
+            request = {"kind": "run", "text": text}
+            progress = None
+            if active.request_id is not None:
+                request["request_id"] = active.request_id
+                progress = lambda frame: self._worker_progress(active, frame)
+            reply = worker.request(request, timeout=timeout, expected="result", cancelled=self._closing,
+                                   on_progress=progress)
             self.policy.check()
             active = self._check_active()
             metadata = reply["metadata"]
@@ -293,12 +375,16 @@ class _Runtime:
             self._control("checkpoint", {})
             self.policy.check()
             self._recent_chat = ()
+            if active.thinking is not None:
+                active.progress("model_reviewed")
             return reply
         except BaseException:
             self.close(abort=True)
             raise
         finally:
             self._active = None
+            if owned_delivery is not None:
+                owned_delivery.close()
 
     def close(self, *, abort: bool = False) -> None:
         with self._close_lock:

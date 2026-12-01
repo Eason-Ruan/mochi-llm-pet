@@ -3,12 +3,48 @@
 from __future__ import annotations
 
 import json
+from queue import Full, Queue
 import sys
+from threading import Lock, Thread
 from time import monotonic
+
+_OUTPUT_LOCK = Lock()
 
 
 def reply(value: dict) -> None:
-    print(json.dumps(value, ensure_ascii=True, separators=(",", ":")), flush=True)
+    with _OUTPUT_LOCK:
+        print(json.dumps(value, ensure_ascii=True, separators=(",", ":")), flush=True)
+
+
+def _progress_reporter(queue: Queue, session_id: str, request_id: str):
+    reported = False
+
+    def notify(notification) -> None:
+        nonlocal reported
+        if reported or getattr(notification, "method", None) != "session.event":
+            return
+        payload = getattr(notification, "payload", None)
+        if not isinstance(payload, dict) or payload.get("sessionId") != session_id:
+            return
+        event = payload.get("event")
+        if not isinstance(event, dict) or event.get("type") not in ("agent/inbox/spliced", "agent/pre-step"):
+            return
+        reported = True
+        try:
+            queue.put_nowait({"kind": "progress", "request_id": request_id, "stage": "preparing"})
+        except Full:
+            pass
+
+    return notify
+
+
+def _write_progress(queue: Queue) -> None:
+    while True:
+        value = queue.get()
+        try:
+            reply(value)
+        except (OSError, ValueError):
+            return
 
 
 def main() -> None:
@@ -22,6 +58,7 @@ def main() -> None:
             session = harness.resume_session(sid) if config["resume"] else harness.start_session(sid)
             session.get_working_directory()
             reply({"kind": "ready"})
+            progress = None
             for line in sys.stdin:
                 request = json.loads(line)
                 if request["kind"] == "close":
@@ -29,7 +66,16 @@ def main() -> None:
                 if request["kind"] != "run":
                     raise ValueError("Unsupported Mochi SDK worker request")
                 started = monotonic()
-                result = session.run(request["input"] if "input" in request else request["text"])
+                model_input = request["input"] if "input" in request else request["text"]
+                request_id = request.get("request_id")
+                if isinstance(request_id, str):
+                    if progress is None:
+                        progress = Queue(maxsize=8)
+                        Thread(target=_write_progress, args=(progress,), daemon=True,
+                               name="mochi-sdk-progress").start()
+                    result = session.run(model_input, on_notification=_progress_reporter(progress, sid, request_id))
+                else:
+                    result = session.run(model_input)
                 elapsed = monotonic() - started
                 answer_id = None
                 for event in reversed(result.events):
@@ -44,6 +90,7 @@ def main() -> None:
                     "kind": "result", "text": result.final_response, "answer_id": answer_id,
                     "finish_reason": result.finish_reason,
                     "metadata": metadata(result.events, sid, elapsed),
+                    **({"request_id": request_id} if isinstance(request_id, str) else {}),
                 })
     except Exception as error:
         reply({"kind": "failure", "error": type(error).__name__})

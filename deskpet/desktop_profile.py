@@ -9,6 +9,7 @@ from .settings import Settings, SettingsStore
 
 
 DESKTOP_NAME = "Mochi"
+THINKING_WINDOW_TITLE = "Mochi Thinking Window"
 
 
 def desktop_data_dir(data_dir: Path | str | None = None) -> Path:

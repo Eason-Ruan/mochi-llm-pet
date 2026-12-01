@@ -23,7 +23,7 @@ from .context import _timestamp
 from .documents import is_mochi_app
 from .media import capture_desktop, recording_frames
 from .realtime import boot_id as system_boot_id, clocks_agree
-from .routes import CloudRouteError, CloudRouteSnapshot
+from .routes import VISION, CloudRouteError, CloudRouteSnapshot
 from .sampling import ACTIVITY_POLL_S, CaptureSchedule, frame_thumbnail, known_video_source
 from .state import Observation, StateObserver, context_revision, local_outcome
 from .vision import MultimodalScreenObservation, ScreenModel, ScreenObservation, analyze_screen
@@ -117,6 +117,8 @@ class ObservationStore(ActivityStore):
                 "document_source": "TEXT", "filtered_fields": "TEXT",
                 "realtime_eligible": "INTEGER NOT NULL DEFAULT 1",
                 "unfiltered_desktop": "INTEGER NOT NULL DEFAULT 0",
+                "vision_user_scope": "TEXT", "vision_route_generation": "INTEGER",
+                "vision_consent_generation": "INTEGER",
             })
             if live:
                 self._add_columns("effective_observations", {
@@ -306,6 +308,7 @@ class ObservationStore(ActivityStore):
     def save_screen(
         self, screen: ScreenObservation, *, processed_at: datetime | None = None,
         realtime_eligible: bool = True, document_source: str | None = None,
+        vision_scope: CloudRouteSnapshot | None = None,
     ) -> None:
         data = asdict(screen)
         data["captured_at"] = _timestamp(screen.captured_at)
@@ -313,6 +316,12 @@ class ObservationStore(ActivityStore):
         data["realtime_eligible"] = int(realtime_eligible)
         data["unfiltered_desktop"] = int(data.get("unfiltered_desktop", False))
         data["document_source"] = document_source if data.get("document_name") else None
+        scoped = (realtime_eligible and data["unfiltered_desktop"] and screen.status == "ready"
+                  and vision_scope is not None and vision_scope.role == VISION and vision_scope.route is not None
+                  and vision_scope.permission and vision_scope.verified)
+        data["vision_user_scope"] = vision_scope.user_scope if scoped else None
+        data["vision_route_generation"] = vision_scope.route_generation if scoped else None
+        data["vision_consent_generation"] = vision_scope.consent_generation if scoped else None
         for field in ("scene_elements", "visible_changes", "filtered_fields"):
             data[field] = json.dumps(data[field], ensure_ascii=False) if field in data else None
         for field in ("activity_kind", "next_check", "document_name"):
@@ -323,11 +332,13 @@ class ObservationStore(ActivityStore):
                     (capture_id, activity_id, captured_at, status, model_id,
                      screen_kind, visible_text_redacted, screen_summary, processed_at,
                      activity_kind, scene_elements, visible_changes, next_check,
-                     document_name, document_source, filtered_fields, realtime_eligible, unfiltered_desktop)
+                     document_name, document_source, filtered_fields, realtime_eligible, unfiltered_desktop,
+                     vision_user_scope, vision_route_generation, vision_consent_generation)
                 VALUES (:capture_id, :activity_id, :captured_at, :status, :model_id,
                         :screen_kind, :visible_text_redacted, :screen_summary, :processed_at,
                         :activity_kind, :scene_elements, :visible_changes, :next_check,
-                        :document_name, :document_source, :filtered_fields, :realtime_eligible, :unfiltered_desktop)
+                        :document_name, :document_source, :filtered_fields, :realtime_eligible, :unfiltered_desktop,
+                        :vision_user_scope, :vision_route_generation, :vision_consent_generation)
             """, data)
 
     def recent_screens(self, since: datetime) -> list[dict]:
@@ -1272,7 +1283,7 @@ def run_live_multimodal(
             if not permission:
                 result = ScreenObservation(result.capture_id, result.activity_id, result.captured_at, "redacted_out", result.model_id)
             store.save_screen(result, processed_at=max(at, result.captured_at), realtime_eligible=realtime,
-                              document_source=finished.document_source)
+                              document_source=finished.document_source, vision_scope=finished.scope)
             if same_activity and not finishing:
                 health = {"ready": "ready", "failed": "model_failed", "redacted_out": "filtered"}[result.status]
                 if getattr(result, "filtered_fields", ()):

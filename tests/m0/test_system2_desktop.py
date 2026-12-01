@@ -321,6 +321,18 @@ def exercise_desktop():
                          and session.prompt.painted, f"visible native proposal {revision}")
                 assert active() is None
                 assert find("refine-bubble-yes").text() == "接受"
+                if revision == 101:
+                    click(session.pet.buttons["thinking"])
+                    thinking = find("refine-thinking-window")
+                    run = wait_for(lambda: next(
+                        (row for row in session._thinking_snapshot()["runs"]
+                         if row["source"] == "background"
+                         and (row.get("presentation") or {}).get("status") == "shown"), None,
+                    ), "Thinking shows the painted proposal")
+                    assert run["initial_observation"]["state"] == "available"
+                    assert session.section is None and active() is None
+                    click(session.pet.buttons["thinking"])
+                    wait_for(lambda: not thinking.isVisible(), "Thinking closes independently of the proposal")
                 if answer == "amend":
                     section("input")
                     button = find("refine-proposal-amend")

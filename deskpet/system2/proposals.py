@@ -54,6 +54,8 @@ def create_tables(db):
         db.execute("ALTER TABLE system2_proposal_presentations ADD COLUMN interruption_level TEXT")
     if "request_sound" not in columns:
         db.execute("ALTER TABLE system2_proposal_presentations ADD COLUMN request_sound INTEGER NOT NULL DEFAULT 0")
+    if "painted_at" not in columns:
+        db.execute("ALTER TABLE system2_proposal_presentations ADD COLUMN painted_at TEXT")
 
 
 def _decode(row):
@@ -107,7 +109,7 @@ def enqueue(db, scope, proposal, *, delivery_id, opportunity_id, context_revisio
         valid_until=excluded.valid_until, observation_cursor=excluded.observation_cursor,
         observation_generation=excluded.observation_generation, channel=excluded.channel,
         route_binding=excluded.route_binding, interruption_level=excluded.interruption_level,
-        request_sound=excluded.request_sound, state='queued',
+        request_sound=excluded.request_sound, state='queued', painted_at=NULL,
         presentation_generation=system2_proposal_presentations.presentation_generation + 1
         WHERE system2_proposal_presentations.state='revoked'""", (
         delivery_id, scope, proposal.id, proposal.version, opportunity_id, context_revision, valid_until.isoformat(),
@@ -128,10 +130,11 @@ def delivery(db, scope, delivery_id):
     """, (scope, delivery_id)).fetchone()
 
 
-def set_delivery(db, scope, delivery_id, state):
+def set_delivery(db, scope, delivery_id, state, *, painted_at=None):
     db.execute("""
-        UPDATE system2_proposal_presentations SET state=? WHERE user_scope=? AND delivery_id=?
-    """, (state, scope, delivery_id))
+        UPDATE system2_proposal_presentations SET state=?,painted_at=coalesce(?,painted_at)
+        WHERE user_scope=? AND delivery_id=?
+    """, (state, painted_at.isoformat() if painted_at is not None else None, scope, delivery_id))
 
 
 def latest_delivery(db, scope, proposal_id):

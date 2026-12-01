@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 from pathlib import Path
+from queue import Queue
 import shutil
 import subprocess
 from threading import Event, Thread
@@ -19,18 +20,21 @@ import pytest
 
 from deskpet import i18n
 from deskpet.c_ui.refine_conversation_store import ConversationStore
+from deskpet.dsh_process import SDKWorker
+from deskpet.dsh_worker import _progress_reporter
 from deskpet.observation_v2.openai_cloud import store_route_credential
 from deskpet.observation_v2.routes import (
     BAILIAN, BAILIAN_BASE_URL, BAILIAN_MODEL, STATE, SYSTEM2, VISION, CloudRoute, CloudRouteError,
 )
 from deskpet.settings import SettingsStore
-from deskpet.system2.dsh import DSHEngine, verify_system2_route
-from deskpet.system2.dsh_projection import project_input, project_tool_result
+from deskpet.system2.dsh import DSHEngine, _initial_observation, verify_system2_route
+from deskpet.system2.dsh_projection import observation_read_coverage, project_input, project_tool_result
 from deskpet.system2.prompt import (
     PROMPT_CORE, PROMPT_SECTIONS, PROMPT_VERSION, SPLIT_PROMPT_VERSION, SYSTEM_PROMPT,
     output_language_instruction,
 )
 from deskpet.system2.tool_schema import tool_definitions
+from deskpet.telemetry import TelemetryDelivery
 
 SUMMARY = "SYNTHETIC-PRIVATE-ACTIVITY"
 RECENT = "SYNTHETIC-PRIVATE-RECENT"
@@ -358,6 +362,178 @@ def test_native_projection_tools_metadata_and_restart(tmp_path, endpoints, monke
         assert all(RECEIPT in json.dumps(request) for request in endpoint.requests[1:])
     finally:
         engine.close()
+
+
+def test_sdk_notification_and_worker_request_are_scoped_and_nonfatal(tmp_path, monkeypatch):
+    progress = Queue(maxsize=1)
+    notify = _progress_reporter(progress, "root", "request")
+    child = SimpleNamespace(method="session.event", payload={"sessionId": "child", "event": {"type": "agent/pre-step"}})
+    notify(child)
+    assert progress.empty()
+    notify(SimpleNamespace(method="session.event", payload={
+        "sessionId": "root", "event": {"type": "agent/inbox/spliced", "data": {"text": TITLE}},
+    }))
+    frame = progress.get_nowait()
+    assert frame == {"kind": "progress", "request_id": "request", "stage": "preparing"}
+
+    lines = Queue()
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: SimpleNamespace(stdout=iter(lines.get, None)))
+
+    def write(self, value):
+        for received in ({**frame, "request_id": "previous"}, {**frame, "text": TITLE}, frame, frame,
+                         {"kind": "result", "request_id": value.get("request_id"), "text": RECEIPT}, frame):
+            lines.put(json.dumps(received))
+
+    monkeypatch.setattr(SDKWorker, "_write", write)
+    worker = SDKWorker(tmp_path, "test-token", label="System 2")
+    seen = []
+    entered, release = Event(), Event()
+
+    def report(accepted):
+        seen.append(accepted)
+        entered.set()
+        release.wait(6)
+        raise ValueError("Telemetry consumer unavailable")
+
+    try:
+        result = worker.request({"kind": "run", "request_id": "request"}, timeout=2, expected="result", on_progress=report)
+        assert result["text"] == RECEIPT
+        assert entered.wait(2)
+        assert seen == [frame]
+        # Observation has no progress callback and its result is independent.
+        assert worker.request({"kind": "run"}, timeout=2, expected="result")["text"] == RECEIPT
+    finally:
+        release.set()
+        lines.put(None)
+        worker._reader.join(timeout=2)
+        if worker._progress_delivery is not None:
+            worker._progress_delivery.close()
+
+
+def test_optional_telemetry_bounds_pending_events_and_keeps_fifo():
+    blocked, release, delivered = Event(), Event(), Event()
+    events = []
+
+    def sink(stage):
+        if stage == "claimed":
+            blocked.set()
+            release.wait(3)
+        events.append(stage)
+        if stage == "finished":
+            delivered.set()
+
+    delivery = TelemetryDelivery(sink, name="telemetry-test", capacity=2)
+    try:
+        delivery("claimed")
+        assert blocked.wait(2)
+        delivery("preparing")
+        delivery("finished")
+        delivery("overflow")
+        assert not events
+    finally:
+        delivery.close()
+        release.set()
+    assert delivered.wait(2)
+    assert events == ["claimed", "preparing", "finished"]
+
+
+def test_initial_observation_uses_only_fields_in_the_projected_sample():
+    request = SimpleNamespace(observation_publication=("producer", 17))
+    assert _initial_observation({"publication_cursor": 17, "current": None}, request) is None
+    at = "2026-11-23T11:14:15+00:00"
+    assert _initial_observation({"current": {"observed_at": at, "title": TITLE}}, request) == {
+        "observed_at": at, "activity_kind": None, "state": None, "producer_generation": "producer",
+        "cursor": 17, "policy_generation": None, "lock_epoch": None,
+    }
+
+
+def test_context_read_coverage_tracks_projected_evidence_only():
+    at = "2026-11-23T11:14:15+00:00"
+    empty = project_tool_result("context_read", {"view": {"current": None, "title": TITLE}}, share=False)
+    assert observation_read_coverage(empty, historical=False) == "empty"
+    view = {"current": {"observed_at": at}, "current_status": "fresh"}
+    current = project_tool_result("context_read", {"view": view}, share=False)
+    assert observation_read_coverage(current, historical=False) == "current"
+    assert observation_read_coverage(current, historical=True) == "history"
+    view["history"] = {"recent": [{"observed_at": at, "summary": SUMMARY}]}
+    full = project_tool_result("context_read", {"view": view}, share=False)
+    assert observation_read_coverage(full, historical=False) == "current_and_history"
+    masked = project_tool_result("context_read", {"view": view}, share=False, args={"activity_window": "last_15m"})
+    assert observation_read_coverage(masked, historical=False) == "empty"
+
+
+def test_native_thinking_tracks_projected_launch_and_authorized_tool_receipts(tmp_path, endpoints):
+    endpoint = endpoints()
+    settings = SettingsStore(tmp_path / "business.sqlite")
+    install_route(settings, endpoint)
+    marker = "test-producer", 4, False
+    engine = DSHEngine(tmp_path, settings=settings, tools=definitions(), observation_guard=lambda: marker)
+    request = turn()
+    events = []
+    reviewed = Event()
+    stalled, release = Event(), Event()
+
+    def thinking(run_id, stage, **fields):
+        if stage == "observation_bound":
+            stalled.set()
+            release.wait(8)
+        events.append((run_id, stage, fields))
+        if stage == "model_reviewed":
+            reviewed.set()
+
+    request.thinking = thinking
+    request.observation_generation = settings.read().observation_generation
+    request.observation_privacy_marker = marker
+    request.observation_publication = (marker[0], 17)
+
+    def provider_reply(_):
+        index = len(endpoint.requests)
+        if index == 3:
+            return {"content": RECEIPT}, "stop"
+        return {"tool_calls": [{
+            "index": 0, "id": f"private-provider-call-{index}", "type": "function",
+            "function": {"name": "context_read", "arguments": json.dumps({"item_id": TITLE})},
+        }]}, "tool_calls"
+
+    def invoke(name, native_call_id, args, *, step_id):
+        assert name == "context_read" and args == {"item_id": TITLE}
+        if native_call_id.endswith("-1"):
+            return {"status": "rejected", "error_code": "INVALID_ARGUMENT", "message": TITLE}
+        return {"status": "applied", "view": snapshot()}
+
+    endpoint.respond = provider_reply
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            running = executor.submit(engine.run, request, invoke)
+            try:
+                assert stalled.wait(8)
+                assert running.result(timeout=5).text == RECEIPT
+            finally:
+                release.set()
+        assert reviewed.wait(2)
+    finally:
+        engine.close()
+    assert {run_id for run_id, _, _ in events} == {request.admission_id}
+    assert len({fields["worker_generation"] for _, _, fields in events}) == 1
+    assert len({fields["request_id"] for _, _, fields in events}) == 1
+    events = [(stage, fields) for _, stage, fields in events if stage != "preparing"]
+    assert [stage for stage, _ in events] == [
+        "observation_bound", "model_requested", "tool_started", "tool_finished", "model_requested",
+        "tool_started", "tool_finished", "model_requested", "model_reviewed",
+    ]
+    assert events[0][1]["initial_observation"] == {
+        "observed_at": snapshot()["current"]["observed_at"], "activity_kind": "unknown", "state": "working",
+        "producer_generation": marker[0], "cursor": 17, "policy_generation": request.observation_generation,
+        "lock_epoch": 4,
+    }
+    assert [fields["step"] for stage, fields in events if stage == "model_requested"] == [1, 2, 3]
+    assert [(fields["tool"], fields["status"], fields["error_code"]) for stage, fields in events
+            if stage == "tool_finished"] == [("context.read", "rejected", "INVALID_ARGUMENT"),
+                                             ("context.read", "applied", None)]
+    assert [fields.get("observation_read") for stage, fields in events if stage == "tool_finished"] == [
+        None, "current_and_history",
+    ]
+    assert all(token not in repr(events) for token in (TITLE, FRAME, SUMMARY, RECEIPT, "private-provider-call"))
 
 
 @pytest.mark.parametrize("reason,semantic,split,version,locale", [
@@ -791,9 +967,12 @@ def test_endpoint_switch_during_send_prevents_first_packet(tmp_path, endpoints):
         return "test-recipient-secret"
 
     engine = DSHEngine(tmp_path, settings=settings, tools=definitions(), credential=credential)
+    stages = []
+    request = turn()
+    request.thinking = lambda _run, stage, **fields: stages.append(stage)
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
-            run = executor.submit(engine.run, turn(), reply)
+            run = executor.submit(engine.run, request, reply)
             try:
                 assert entering.wait(12)
                 install_route(settings, second)
@@ -802,6 +981,7 @@ def test_endpoint_switch_during_send_prevents_first_packet(tmp_path, endpoints):
             with pytest.raises(CloudRouteError):
                 run.result(timeout=10)
         assert first.requests == []
+        assert not {"model_requested", "observation_bound"} & set(stages)
         assert engine.run(turn(), reply).text == RECEIPT
         assert first.requests == []
         assert_full_wire(second.requests)

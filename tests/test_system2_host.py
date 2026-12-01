@@ -47,7 +47,7 @@ class ProcessLost(BaseException):
 def runtime(tmp_path):
     business = LocalBusiness(tmp_path)
 
-    def host(callback):
+    def host(callback, *, thinking=None):
         gateway = System2ToolExecutor(
             business.path, items=business.items, phases=business.phases, settings=business.settings,
             scheduler=business.scheduler,
@@ -55,11 +55,53 @@ def runtime(tmp_path):
         return System2Host(
             tmp_path, scheduler=business.scheduler, gateway=gateway, engine=FixtureEngine(callback),
             settings_store=business.settings, clock=business.clock, manage_scheduler=False,
-            context_reader=business.scheduler.observation, timezone="Asia/Shanghai",
+            context_reader=business.scheduler.observation, timezone="Asia/Shanghai", thinking=thinking,
         )
 
     yield business, host
     business.close()
+
+
+def test_thinking_host_marks_only_committed_finishes_and_local_proposal_buttons(runtime):
+    _, create = runtime
+    events = []
+    terminal = Event()
+
+    def record(run_id, stage, **fields):
+        saved_decisions = {record["decision_id"] for record in host.decision_records()}
+        assert isinstance(fields.pop("event_wall_at"), datetime)
+        assert isinstance(fields.pop("event_monotonic_s"), (int, float))
+        events.append((run_id, stage, fields, run_id in saved_decisions))
+        if sum(event[1] == "finished" for event in events) == 3:
+            terminal.set()
+        raise ValueError("Telemetry sink unavailable")
+
+    host = create(lambda *_: "Model response must stay out of the trace", thinking=record)
+    try:
+        chat = host.submit_user("User message must stay out of the trace")
+        button = host.resolve_proposal("missing-proposal", "accept", version=1)
+        assert events == []
+        assert host.pump() and host.pump()
+        host.engine.callback = lambda *_: ""
+        empty = host.submit_user("User message gets an empty response")
+        assert host.pump()
+        assert terminal.wait(2)
+        assert [turn.admission_id for turn in host.engine.turns] == [chat, empty]
+        claims = [(run, fields) for run, stage, fields, _ in events if stage == "claimed"]
+        assert claims == [(button, {"source": "local", "reasons": ("proposal_button",)}),
+                          (chat, {"source": "user", "reasons": ("user_message",)}),
+                          (empty, {"source": "user", "reasons": ("user_message",)})]
+        assert [run for run, stage, _, _ in events if stage == "preparing"] == [chat, empty]
+        finishes = [(run, fields, saved) for run, stage, fields, saved in events if stage == "finished"]
+        assert [run for run, _, _ in finishes] == [button, chat, empty]
+        assert all(saved for _, _, saved in finishes)
+        assert [fields["outcome"] for _, fields, _ in finishes] == ["rejected", "answered", "failed"]
+        assert all(record["finished_at"] for record in host.decision_records())
+        assert host.decision_records()[0]["decision_id"] == empty
+        assert host.decision_records()[0]["run_outcome"] == "failed"
+        assert "must stay out" not in repr(events)
+    finally:
+        host.close()
 
 
 def test_selected_command_does_not_disclose_a_previous_admissions_receipt(runtime):
@@ -647,6 +689,9 @@ def test_committed_lost_reply_is_reconciled_and_timed_out_start_never_runs_again
         [{"source": "program", "text": "已开始 · 25 分钟"}, interrupted],
         [interrupted],
     ]
+    decisions = recovered.decision_records()
+    assert all(record["failure"] == record["run_outcome"] == "interrupted" for record in decisions)
+    assert any(result["outcome"] == "committed" for record in decisions for result in record["action_results"])
     assert len(business.phases.list_phases()) == 1
     recovered.close()
 

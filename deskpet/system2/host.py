@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 import json
 import logging
@@ -30,7 +30,10 @@ from .intent import (
 )
 from .jev_shadow import JevShadow, is_pure_tick
 from .prompt import PROMPT_VERSION, SPLIT_PROMPT_VERSION, output_language_instruction, select_prompt
-from .protocol import EngineReply, ToolAuthority, TurnRequest
+from .protocol import (
+    THINKING_TOOL_ERRORS, THINKING_TOOL_OUTCOMES, EngineReply, ThinkingDelivery, ToolAuthority, TurnRequest,
+    publish_thinking,
+)
 from .semantic_policy import background_grants, semantic_background_enabled, text_sharing_allowed
 from .timing_context import condition_digest, verified_route_binding
 from .tool_schema import READ_TOOLS, canonical_tool_name, validate_tool_args
@@ -115,6 +118,15 @@ _RECEIPT_MESSAGES = {
 }
 _HANDLED = ("已处理。", "Done.")
 _STALE = {"STALE_TASK", "STALE_CONTEXT", "STALE_VERSION", "STALE_PROPOSAL"}
+_THINKING_WAKE_REASONS = {
+    "tick", "resume", "phase_elapsed", "focus_released", "window_estimate", "window_open", "window_close",
+    "scheduled_recheck", "reminder_recheck", "focus_suggestion", "pet_presentation",
+    "presentation_context_changed", "user_message", "proposal_button",
+}
+_THINKING_DECISION_REASONS = _REASONS.keys() | {code.lower() for code in THINKING_TOOL_ERRORS} | {
+    "accepted", "applied", "pending", "rejected", "timeout", "failed",
+}
+_THINKING_DECISION_FIELDS = {"finished_at", "failure", "run_outcome"}
 
 
 def _as_dict(value) -> dict:
@@ -320,6 +332,7 @@ class System2Host:
         self, data_dir: Path | str, *, scheduler, gateway, engine=None, context_reader=None,
         settings_store=None, clock=None, user_scope="default", display_capabilities=None,
         timezone=None, manage_scheduler=True, turn_timeout_s=45.0, jev_settings_provider=None, jev_client=None,
+        thinking: Callable[..., None] | None = None,
     ):
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.user_scope = user_scope
@@ -360,8 +373,9 @@ class System2Host:
         self._worker = None
         self._proposal_worker = None
         self._maintenance = None
+        self._thinking = ThinkingDelivery(thinking, clock=self.clock) if thinking is not None else None
         self._jev = JevShadow(self._store, self.clock, self._jev_context, self._stopping,
-                              settings_provider=jev_settings_provider, client=jev_client)
+                              settings_provider=jev_settings_provider, client=jev_client, thinking=self._thinking)
 
     @staticmethod
     def _event_id(value) -> str:
@@ -523,6 +537,8 @@ class System2Host:
                 self._proposal_worker.join(timeout=2.0)
             if self._maintenance is not None:
                 self._maintenance.join(timeout=2.0)
+            if self._thinking is not None:
+                self._thinking.close()
 
     def suspend_background(self):
         self._background_suspended.set()
@@ -802,8 +818,10 @@ class System2Host:
             "recheck_items": rechecks,
             "pending_proposals": list(self._pending_proposals(as_of)),
             "display_capabilities": caps or {},
-            "recent_decisions": (list(self._store.decisions(6, background_only=True))
-                                 if admission.source == "user" or semantic_background_enabled() else []),
+            "recent_decisions": [
+                {key: value for key, value in decision.items() if key not in _THINKING_DECISION_FIELDS}
+                for decision in self._store.decisions(6, background_only=True)
+            ] if admission.source == "user" or semantic_background_enabled() else [],
             "opportunity_id": schedule.get("opportunity_id"),
             "publication_cursor": schedule.get("publication_cursor"),
         }
@@ -1135,6 +1153,17 @@ class System2Host:
             reviewed_at, jev_review = real_review
         response = self._user_reply(admission, receipts, engine_reply, failure)
         decision = self._decision(admission, as_of, receipts, engine_reply, failure, context)
+        if failure:
+            decision["failure"] = failure
+            outcome = "interrupted" if failure in {"superseded", "interrupted"} else "failed"
+        elif receipts:
+            result = decision["action_results"][-1]["outcome"]
+            outcome = result if isinstance(result, str) and result in THINKING_TOOL_OUTCOMES else "unknown"
+        elif response is not None:
+            outcome = "answered" if response["status"] == "answered" else "failed"
+        else:
+            outcome = "quiet"
+        decision["run_outcome"] = outcome
         recover_wakes = review_scope = None
         if admission.source == "background" and semantic_background_enabled():
             recover_at = self.clock.wall_now()
@@ -1150,9 +1179,18 @@ class System2Host:
                                                immediate=failure == "interrupted", db=db)
 
         version = (engine_reply.metadata or {}).get("prompt_version", PROMPT_VERSION)
-        self._store.finish(admission, decision, response, engine_reply.session_id, version,
-                           expected_state=current.state, recover_wakes=recover_wakes, review_scope=review_scope,
-                           model_reviewed_at=reviewed_at, jev_review=jev_review)
+        decision["finished_at"] = timestamp(self.clock.wall_now())
+        saved = self._store.finish(
+            admission, decision, response, engine_reply.session_id, version,
+            expected_state=current.state, recover_wakes=recover_wakes, review_scope=review_scope,
+            model_reviewed_at=reviewed_at, jev_review=jev_review,
+        )
+        if saved and self._thinking is not None:
+            reason = failure or decision["reason_code"]
+            publish_thinking(
+                self._thinking, admission.admission_id, "finished", action=decision["action"],
+                outcome=outcome, reason_code=reason if reason in _THINKING_DECISION_REASONS else "unknown",
+            )
 
     def _chat_after_commit(self, admission, intent, bound, subject_ref, version, catalog):
         context, schedule = self._snapshot(admission, self.clock.wall_now(), catalog=catalog)
@@ -1179,6 +1217,8 @@ class System2Host:
             return
         intent = admission.user_intent if admission.source == "user" else None
         button = intent.get("proposal_button") if intent else None
+        if not button:
+            publish_thinking(self._thinking, admission.admission_id, "preparing")
         semantic_chat = intent is not None and not button
         semantic_background = admission.source == "background" and semantic_background_enabled()
         observation_generation = self.settings.read().observation_generation
@@ -1301,6 +1341,12 @@ class System2Host:
                 needs_refresh = needs_refresh or result.get("error_code") in _STALE
                 return result
 
+        publication = None
+        if self._thinking is not None and context["current"] is not None:
+            producer, cursor = schedule.get("producer_generation"), schedule.get("publication_cursor")
+            if isinstance(producer, str) and type(cursor) is int and cursor > 0:
+                # _snapshot matches the current projection to the scheduler head.
+                publication = (producer, cursor)
         request = TurnRequest(
             admission.admission_id, admission.step_id, selection.text + output_language_instruction(), json_text({
                 "origin": admission.source,
@@ -1316,6 +1362,7 @@ class System2Host:
             allowed_tools=tuple(sorted(READ_TOOLS | grants.keys())), expires_at=admission.expires_at,
             observation_generation=observation_generation, observation_privacy_marker=observation_marker,
             observation_document_query=semantic_background, model_route=model_route,
+            observation_publication=publication, thinking=self._thinking,
         )
         failure = None
         try:
@@ -1358,12 +1405,26 @@ class System2Host:
                 return False
             # A user command can commit between the polling sample and the claim.
             as_of = self.clock.wall_now()
+            if self._thinking is not None:
+                reasons = tuple(dict.fromkeys(
+                    reason if isinstance(reason, str) and reason in _THINKING_WAKE_REASONS else "other"
+                    for reason in admission.event["trigger_reasons"]
+                ))
+                publish_thinking(
+                    self._thinking, admission.admission_id, "claimed",
+                    source="local" if proposal_buttons else admission.source, reasons=reasons,
+                )
             try:
                 if (admission.source == "background" and background is not None and is_pure_tick(background[0])
                         and hasattr(self.scheduler, "jev_tick_context")):
                     self._jev.start(admission, as_of)
+                else:
+                    reason = ("user_event" if admission.source == "user" else
+                              "scheduler_unsupported" if is_pure_tick(admission.event) else "event_wake")
+                    self._jev.report(admission, "not_applicable", reason)
             except Exception as exc:
                 log.info("Jev shadow dispatch failed (%s)", type(exc).__name__)
+                self._jev.report(admission, "local_error", "local_error")
             try:
                 self._run(admission, as_of)
             except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:

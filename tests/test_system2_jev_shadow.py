@@ -35,13 +35,13 @@ def runtime(tmp_path):
     business = LocalBusiness(tmp_path)
     hosts = []
 
-    def host(client, *, provider=None, decide=None, pet_card=False):
+    def host(client, *, provider=None, decide=None, pet_card=False, thinking=None):
         engine = FixtureEngine(decide or (lambda *_: '{"action":"quiet","reason_code":"busy"}'))
         instance = System2Host(
             tmp_path, scheduler=business.scheduler, gateway=business.tools, engine=engine,
             settings_store=business.settings, clock=business.clock, manage_scheduler=False,
             context_reader=business.scheduler.observation, display_capabilities={"pet_card": pet_card},
-            jev_settings_provider=provider or (lambda: _PROVIDER), jev_client=client,
+            jev_settings_provider=provider or (lambda: _PROVIDER), jev_client=client, thinking=thinking,
         )
         hosts.append(instance)
         return instance
@@ -81,10 +81,27 @@ def test_shadow_completion_and_usage_are_independent_of_real_background_review(r
         "ok", 9, "defer", 0.97, 81, 8, probabilities={"defer": 0.97, "wake_system2": 0.03},
         send_started_at=business.clock.wall_now(),
     ) if allowed() else JevResult("cancelled", 0))
-    host = create(client)
+    trace = []
+    finished = Event()
+
+    def record(run_id, stage, **fields):
+        if stage.startswith("jev_"):
+            trace.append((run_id, stage, fields["jev"]))
+            if stage == "jev_finished":
+                finished.set()
+
+    host = create(client, thinking=record)
     _tick(business)
     assert host.pump()
     first, = _records(host)
+    assert finished.wait(2)
+    assert trace == [
+        (first["admission_id"], "jev_started", {"mode": "shadow", "status": "started"}),
+        (first["admission_id"], "jev_finished", {
+            "mode": "shadow", "status": "ok", "host_reason": "no_candidate", "requested": True,
+            "host_choice": "defer", "model_choice": "defer", "confidence": 0.97, "latency_ms": 9,
+        }),
+    ]
     assert first["status"] == "ok"
     assert first["last_real_review_at"] is None
     assert first["sent_at"] == first["started_at"] == first["completed_at"]

@@ -74,7 +74,8 @@ class ModelGateway:
     def __init__(
         self, policy: SendPolicy, *, tool_names: frozenset[str],
         invoke: Callable[[dict], dict], credential: Callable[[CloudRoute], str],
-        admit_request: Callable[[frozenset[str]], None], check_active: Callable[[], BailianTurn],
+        admit_request: Callable[[frozenset[str]], Callable[[], None] | None],
+        check_active: Callable[[], BailianTurn],
     ) -> None:
         self.policy = policy
         self._tool_names = tool_names
@@ -107,7 +108,7 @@ class ModelGateway:
         self.policy.check()
         return self._check_active()
 
-    def _validate_model_body(self, body: object) -> dict:
+    def _validate_model_body(self, body: object) -> tuple[dict, Callable[[], None] | None]:
         route = self.policy.snapshot.route
         assert route is not None
         if not isinstance(body, dict) or body.get("model") != route.model or body.get("stream") is not True:
@@ -142,8 +143,7 @@ class ModelGateway:
         forwarded = {key: value for key, value in body.items() if key in allowed}
         if route.provider_kind == "openai":
             forwarded["store"] = False
-        self._admit_request(frozenset(names))
-        return forwarded
+        return forwarded, self._admit_request(frozenset(names))
 
     def _handler(self):
         gateway = self
@@ -183,7 +183,8 @@ class ModelGateway:
                             raise CloudRouteError("Unsupported System 2 tool")
                         self._write(200, gateway._invoke(data))
                     else:
-                        gateway._forward(gateway._validate_model_body(data), self)
+                        body, on_send = gateway._validate_model_body(data)
+                        gateway._forward(body, self, on_send)
                 except httpx.TimeoutException:
                     gateway.last_failure = "System 2 endpoint timed out"
                     if not getattr(self, "_streaming", False):
@@ -199,7 +200,9 @@ class ModelGateway:
 
         return Handler
 
-    def _forward(self, body: dict, handler: BaseHTTPRequestHandler) -> None:
+    def _forward(
+        self, body: dict, handler: BaseHTTPRequestHandler, on_send: Callable[[], None] | None,
+    ) -> None:
         route = self.policy.snapshot.route
         assert route is not None
         if httpcore.__version__ != "1.0.9":
@@ -240,6 +243,8 @@ class ModelGateway:
                 )
             elif event == "http11.send_request_body.complete":
                 release()
+                if on_send is not None:
+                    on_send()
 
         def monitor() -> None:
             while not finished.wait(0.1):

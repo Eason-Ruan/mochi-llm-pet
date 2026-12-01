@@ -606,9 +606,11 @@ def test_unfiltered_desktop_requires_qwen_and_publishes_its_summary(tmp_path, mo
     assert len(uploaded) == 1 and uploaded[0]["image"] == _frame()
     with sqlite3.connect(database) as conn:
         assert conn.execute("""
-            SELECT a.app_name, s.status, s.screen_summary, s.unfiltered_desktop
+            SELECT a.app_name, s.status, s.screen_summary, s.unfiltered_desktop,
+                   s.vision_user_scope, s.vision_route_generation, s.vision_consent_generation
             FROM screen_observations s JOIN activities a USING (activity_id)
-        """).fetchone() == (None, "ready", summary, 1)
+        """).fetchone() == (None, "ready", summary, 1, snapshot.user_scope,
+                            snapshot.route_generation, snapshot.consent_generation)
         assert conn.execute("""
             SELECT summary FROM effective_observations WHERE activity_kind='work'
         """).fetchone() == (summary,)

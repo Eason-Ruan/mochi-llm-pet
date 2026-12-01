@@ -442,21 +442,21 @@ class AdmissionStore:
         return _failure(command_id, "RESULT_UNKNOWN") if uncertain else None
 
     def finish(self, admission, decision, reply, session_id, prompt_version, *, expected_state,
-               recover_wakes=None, review_scope=None, model_reviewed_at=None, jev_review=None):
+               recover_wakes=None, review_scope=None, model_reviewed_at=None, jev_review=None) -> bool:
         with self.write() as db:
             if not self._owned(db):
-                return
+                return False
             row = db.execute("SELECT state, sequence FROM s2_admissions WHERE admission_id = ?",
                              (admission.admission_id,)).fetchone()
             if not row or row["state"] != expected_state:
-                return
+                return False
             inserted = db.execute("""INSERT OR IGNORE INTO s2_decisions
                 (decision_id, user_scope, as_of, record, model_reviewed_at, jev_review) VALUES (?, ?, ?, ?, ?, ?)""",
                                   (admission.admission_id, self.scope, decision["as_of"], json_text(decision),
                                    timestamp(model_reviewed_at) if model_reviewed_at is not None else None,
                                    json_text(jev_review) if jev_review is not None else None))
             if inserted.rowcount != 1:
-                return
+                return False
             if admission.source == "background" and not _scope_review_origin(admission.event):
                 if review_scope is not None:
                     review_scope(db)
@@ -480,6 +480,7 @@ class AdmissionStore:
             db.execute("""
                 UPDATE s2_admissions SET state = 'complete' WHERE admission_id = ? AND state = 'running'
             """, (admission.admission_id,))
+        return True
 
     def jev_tick_current(self, admission_id, *, db) -> bool:
         return self._owned(db) and db.execute("""

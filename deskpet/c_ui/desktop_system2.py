@@ -6,6 +6,7 @@ from datetime import datetime
 from hashlib import sha256
 import json
 import sqlite3
+from threading import Event
 
 from deskpet.i18n import tr
 from deskpet.observation_v2.routes import SYSTEM2
@@ -21,6 +22,7 @@ class DesktopSystem2:
         from deskpet.system2.host import System2Host
         from deskpet.system2.items import ItemService
         from deskpet.system2.scheduler import Scheduler
+        from deskpet.system2.thinking import ThinkingReader, ThinkingTrace
         from deskpet.system2.tools import System2ToolExecutor
 
         self.env = env
@@ -42,12 +44,19 @@ class DesktopSystem2:
             scheduler=self.scheduler, pet=self.pet, context_reader=env.observation_context_reader,
             now=env.clock.wall_now,
         )
+        self._sleeping = Event()
+        thinking_trace = ThinkingTrace(env.clock)
+        self.thinking = ThinkingReader(
+            args.business_database, clock=env.clock, settings=settings,
+            observation_reader=env.observation_context_reader, lock_probe=self.lock_probe,
+            trace=thinking_trace, sleeping=self._sleeping.is_set,
+        )
         self.host = System2Host(
             args.data_dir, scheduler=self.scheduler, gateway=self.gateway, settings_store=settings,
             context_reader=env.observation_context_reader, clock=env.clock,
             engine=getattr(args, "system2_engine", None),
             display_capabilities=args.desktop_display_capabilities,
-            timezone=timezone.key,
+            timezone=timezone.key, thinking=thinking_trace.record,
         )
         self.gateway.after_local_commit = self.host.fence_local
         self.host.start()
@@ -63,6 +72,7 @@ class DesktopSystem2:
         else:
             self.env.sessions.record_sleep()
             self.scheduler.close_opportunity(reason="sleep")
+        self._sleeping.set()
 
     def _suspend_in_transaction(self, db, at):
         self.host.fence_background(db)
@@ -77,6 +87,7 @@ class DesktopSystem2:
             if semantic:
                 self.env.tasks.pump()
         finally:
+            self._sleeping.clear()
             self.host.resume_background()
 
     def _resume_in_transaction(self, db, at):

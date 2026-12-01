@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from PIL import Image
 import pytest
 
+from deskpet.desktop_profile import THINKING_WINDOW_TITLE
 from deskpet.observation_v2 import desktop_capture
 from deskpet.observation_v2.activity import ActivitySample
 from deskpet.observation_v2.media import DesktopCaptureRestricted, capture_filtered_desktop, capture_unfiltered_desktop
@@ -59,7 +60,7 @@ def native_capture(monkeypatch):
     state = SimpleNamespace(windows=[], requested=[], inventory_calls=0, deny_permission=False, fail_image=False,
                             session=(False, "console"), display_ids=(1, 2), after_capture=None, front_pid=80,
                             observed_front_pid=80, applications={}, quartz_only=set(), sck_only=set(),
-                            single_requested=[], dock_image=None, raw_requested=[],
+                            single_requested=[], dock_image=None, raw_requested=[], raw_exclusions=[],
                             screens={1: (0, 0, 1200, 800, 2400, 1600), 2: (1200, 0, 1200, 800, 2400, 1600)})
     displays = {index: SimpleNamespace(displayID=lambda index=index: index) for index in (1, 2)}
     workspace = SimpleNamespace(
@@ -89,9 +90,12 @@ def native_capture(monkeypatch):
         state.inventory_calls += 1
         if state.inventory_calls == 2 and state.after_capture is not None:
             state.after_capture()
-        content = SimpleNamespace(displays=lambda: list(displays.values()))
-        if exclude_desktop:
-            content.windows = lambda: [window for window, _ in state.windows if window.windowID() not in state.quartz_only]
+        content = SimpleNamespace(
+            displays=lambda: list(displays.values()),
+            windows=lambda: [window for window, _ in state.windows if window.windowID() not in state.quartz_only],
+            applications=lambda: list({window.owningApplication().processID(): window.owningApplication()
+                                       for window, _ in state.windows}.values()),
+        )
         complete(content, None)
 
     def capture(filter_, config, complete):
@@ -154,6 +158,12 @@ def native_capture(monkeypatch):
 
     def whole_display_filter(display, exclusions):
         assert not exclusions
+        state.raw_exclusions.append(((), ()))
+        return SimpleNamespace(display_id=display.displayID(), window_ids=None)
+
+    def exclude_apps(display, applications, exceptions):
+        state.raw_exclusions.append((tuple(app.processID() for app in applications),
+                                     tuple(window.windowID() for window in exceptions)))
         return SimpleNamespace(display_id=display.displayID(), window_ids=None)
 
     appkit = SimpleNamespace(
@@ -170,6 +180,7 @@ def native_capture(monkeypatch):
         ),
         SCContentFilter=SimpleNamespace(alloc=lambda: SimpleNamespace(
             initWithDisplay_excludingWindows_=whole_display_filter,
+            initWithDisplay_excludingApplications_exceptingWindows_=exclude_apps,
             initWithDisplay_includingWindows_=lambda display, windows: SimpleNamespace(
                 display_id=display.displayID(), window_ids=tuple(window.windowID() for window in windows),
             ),
@@ -521,9 +532,9 @@ def test_never_uses_unfiltered_fallback(native_capture, monkeypatch, condition, 
     assert not native_capture.raw_requested
 
 
-def test_unfiltered_capture_uses_only_display_metadata(native_capture, monkeypatch):
+def test_unfiltered_capture_does_not_consult_foreground_or_quartz_window_metadata(native_capture, monkeypatch):
     def forbidden(*args):
-        pytest.fail("Unfiltered display capture must not inspect windows or foreground applications")
+        pytest.fail("Unfiltered capture should only identify Mochi's own Thinking window")
 
     monkeypatch.setattr(sys.modules["Quartz"], "CGWindowListCopyWindowInfo", forbidden)
     monkeypatch.setattr(sys.modules["AppKit"].NSWorkspace, "sharedWorkspace", forbidden)
@@ -532,12 +543,31 @@ def test_unfiltered_capture_uses_only_display_metadata(native_capture, monkeypat
     assert not result.foreground_excluded
     assert native_capture.inventory_calls == 2
     assert not native_capture.requested
+    assert native_capture.raw_exclusions == [((), ()), ((), ())]
     assert [display for display, _ in native_capture.raw_requested] == [1, 2]
     with Image.open(BytesIO(result.jpeg)) as frame:
         assert frame.format == "JPEG"
         assert frame.width <= 2048
         assert frame.getpixel((100, 100))[2] > frame.getpixel((100, 100))[1]
         assert frame.getpixel((frame.width - 100, 100))[1] > frame.getpixel((frame.width - 100, 100))[2]
+
+
+def test_unfiltered_capture_excludes_only_the_own_thinking_window(native_capture):
+    native_capture.windows[:] = [
+        _native_window(8, os.getpid(), 0, title=THINKING_WINDOW_TITLE, layer=3),
+        _native_window(9, os.getpid(), 0, title="Mochi", layer=3),
+        _native_window(10, os.getpid() + 1, 50, title=THINKING_WINDOW_TITLE),
+    ]
+    capture_unfiltered_desktop(_sample(), platform="darwin")
+    assert native_capture.raw_exclusions == [((os.getpid(),), (9,))] * 2
+
+
+def test_unfiltered_capture_excludes_thinking_window_even_before_it_opens(native_capture):
+    native_capture.windows.append(_native_window(9, os.getpid(), 0, title="Mochi", layer=3))
+    window = _native_window(8, os.getpid(), 0, title=THINKING_WINDOW_TITLE, layer=3)
+    native_capture.after_capture = lambda: native_capture.windows.append(window)
+    capture_unfiltered_desktop(_sample(), platform="darwin")
+    assert native_capture.raw_exclusions == [((os.getpid(),), (9,))] * 2
 
 
 @pytest.mark.parametrize("attribute, value, reason", [

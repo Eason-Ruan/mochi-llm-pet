@@ -70,6 +70,7 @@ class RefineSession(RefineDeliveryMixin):
         self._last_service_error = None
         self._chat_selected_ref = None
         self._system2 = None
+        self._thinking_window = None
         self._display_capabilities = {"pet_card": False, "pet_badge": True, "os_notification": False}
         self._presented_proposals = set()
         self._synthetic_delivery = getattr(args, "synthetic_delivery", False)
@@ -93,10 +94,14 @@ class RefineSession(RefineDeliveryMixin):
             home = self.settings.value("homeAnchor", type=QPoint)
         self.pet = RefinePet(
             diagnostics=not self.production, voice_available=not self.production,
-            home=home,
+            home=home, thinking_available=self.production,
         )
         if self.production:
+            from .thinking_window import ThinkingWindow
+
             self.pet.home_moved.connect(lambda position: self.settings.setValue("homeAnchor", position))
+            self._thinking_window = ThinkingWindow(self.pet, self._thinking_snapshot, timezone=user_timezone)
+            self.pet.thinking_requested.connect(self._thinking_window.toggle)
 
         if self.production:
             from .reminder import ReminderPanel
@@ -249,8 +254,15 @@ class RefineSession(RefineDeliveryMixin):
         self._drain_native_reminder_responses()
 
     def _desktop_power_event(self, action):
+        if action["kind"] == "system_sleep" and self._thinking_window is not None:
+            self._thinking_window.close()
         self.presentation.power_event(action["kind"])
         self.window.action.emit(action)
+
+    def _thinking_snapshot(self):
+        if self._system2 is None:
+            return {"runs": [], "observation": {"status": "unavailable"}}
+        return self._system2.thinking.snapshot()
 
     def _queue_chat_message(self, message_id, text, *, proposal=None, supersedes_message_id=None):
         context = {"selected_ref": self._chat_selected_ref}
@@ -830,6 +842,8 @@ class RefineSession(RefineDeliveryMixin):
         self.presentation.restore_fallbacks(finished=self._finish_desktop)
 
     def _finish_desktop(self):
+        if self._thinking_window is not None:
+            self._thinking_window.close()
         if self._power is not None:
             self._power.close()
         if self._observer_timer is not None:

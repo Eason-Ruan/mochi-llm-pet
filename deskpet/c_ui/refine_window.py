@@ -400,11 +400,13 @@ class RefinePet(DesktopPet):
 
     section_requested = pyqtSignal(str)
     input_held = pyqtSignal()
+    thinking_requested = pyqtSignal()
+    thinking_geometry_changed = pyqtSignal()
     diagnostics_requested = pyqtSignal()
     collapsed = pyqtSignal()
     home_moved = pyqtSignal(QPoint)
 
-    def __init__(self, *, diagnostics=True, voice_available=True, home=None):
+    def __init__(self, *, diagnostics=True, voice_available=True, home=None, thinking_available=False):
         super().__init__()
         self.setWindowTitle("Mochi")
         if sys.platform == "darwin":
@@ -433,6 +435,10 @@ class RefinePet(DesktopPet):
         self._cat_area = QRect(0, 0, WIDTH, CAT_HEIGHT)
         self._backing_store_paint = False
         self.bubble: _Bubble | None = None
+        self._bubble_rect = QRect()
+        self._thinking_open = False
+        self._thinking_slot = None
+        self._thinking_control_panel = None
         self._in_layout = False
         self._last_geometry = None
 
@@ -441,20 +447,44 @@ class RefinePet(DesktopPet):
         self.toolbar.setFixedSize(280, 58)
         row = QHBoxLayout(self.toolbar)
         row.setContentsMargins(9, 8, 9, 10)
-        row.setSpacing(7)
+        row.setSpacing(5 if thinking_available else 7)
         self.buttons = {}
-        for key, label, width in (
+        controls = [
             ("reminders", tr("提醒事项", "Reminders"), 68),
             ("work", tr("专注与回顾", "Focus & review"), 44),
             ("input", tr("语音输入", "Voice input"), 44),
             ("settings", tr("设置", "Settings"), 44),
             ("collapse", tr("收起菜单", "Collapse menu"), 34),
-        ):
-            button = _button(self.toolbar, f"refine-menu-{key}", label, width, 40, hold=key == "input")
+        ]
+        if thinking_available:
+            controls.insert(3, ("thinking", tr("思考窗", "Thinking"), 34))
+            compact_widths = {"reminders": 63, "work": 33, "input": 41, "settings": 32}
+            controls = [(key, label, compact_widths.get(key, width)) for key, label, width in controls]
+        for key, label, width in controls:
+            native_control = key == "thinking" and QGuiApplication.platformName() == "cocoa"
+            parent = self if native_control else self.toolbar
+            button = _button(parent, f"refine-menu-{key}", label, width, 40, hold=key == "input")
             self.buttons[key] = button
-            row.addWidget(button)
+            if native_control:
+                from .macos_desktops import MacFocusBubblePanel
+
+                # The hit target gets its own nonactivating panel. Other toolbar buttons
+                # still belong to the regular pet and can open editors as before.
+                button.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                                      | Qt.WindowType.WindowDoesNotAcceptFocus)
+                button.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+                button.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+                self._thinking_slot = QWidget(self.toolbar)
+                self._thinking_slot.setFixedSize(button.size())
+                row.addWidget(self._thinking_slot)
+                self._thinking_control_panel = MacFocusBubblePanel(button, allow_key=False, over_pet=True)
+            else:
+                row.addWidget(button)
             if key == "collapse":
                 button.clicked.connect(self._collapse)
+            elif key == "thinking":
+                button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                button.clicked.connect(self.thinking_requested)
             else:
                 button.clicked.connect(lambda _checked=False, section=key: self.section_requested.emit(section))
 
@@ -484,7 +514,7 @@ class RefinePet(DesktopPet):
         self._proposal_badge.setObjectName("refine-proposal-count")
         self._proposal_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._proposal_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._proposal_badge.setGeometry(24, 3, 17, 15)
+        self._proposal_badge.setGeometry(self.buttons["input"].width() - 20, 3, 17, 15)
         self._proposal_badge.setStyleSheet(f"color: {TEXT}; background: {PEACH}; border-radius: 5px; font: 700 10px;")
         self._proposal_badge.hide()
 
@@ -586,7 +616,7 @@ class RefinePet(DesktopPet):
 
     def _update_buttons(self):
         for key, button in self.buttons.items():
-            selected = key == self._section
+            selected = self._thinking_open if key == "thinking" else key == self._section
             if button.property("selected") != selected:
                 button.setProperty("selected", selected)
                 button.style().unpolish(button)
@@ -622,11 +652,45 @@ class RefinePet(DesktopPet):
                 if state:
                     label += f" · {state}"
                 button.setIcon(icon(glyph, color, 16))
+            elif key == "thinking":
+                label = (tr("收起思考窗", "Close Thinking") if selected else tr("打开思考窗", "Open Thinking"))
+                button.setIcon(icon("thinking", color, 17))
             else:
                 label = tr("设置", "Settings") if key == "settings" else tr("收起菜单", "Collapse menu")
                 button.setIcon(icon("up" if key == "collapse" else key, color, 16))
             button.setAccessibleName(label)
             button.setToolTip(label)
+
+    def set_thinking_open(self, opened: bool) -> None:
+        if self._thinking_open != opened:
+            self._thinking_open = opened
+            self._update_buttons()
+
+    def thinking_geometry(self):
+        """Return the toolbar and occupied regions in Qt's global coordinates."""
+        if not (self._expanded and self.toolbar.isVisible() and self.isVisible() and not self.isMinimized()):
+            return None
+        toolbar = self.toolbar.geometry()
+        occupied = [toolbar, self._cat_area]
+        if self.bubble is not None:
+            occupied.append(self._bubble_rect)
+        if self._panel is not None:
+            occupied.append(self._panel.geometry())
+        origin = self.mapToGlobal(QPoint())
+        return toolbar.translated(origin), [rect.translated(origin) for rect in occupied]
+
+    def _sync_thinking_control(self):
+        if self._thinking_control_panel is None:
+            return
+        button = self.buttons["thinking"]
+        visible = self.thinking_geometry() is not None
+        if visible:
+            self.toolbar.layout().activate()
+            rect = self._thinking_slot.geometry().translated(self.toolbar.pos())
+            self._thinking_control_panel.place(rect)
+        if visible != button.isVisible():
+            button.setVisible(visible)
+        self._thinking_control_panel.set_visible(visible)
 
     def set_section(self, key: str | None, widget: QWidget | None) -> None:
         self._section = key
@@ -784,6 +848,9 @@ class RefinePet(DesktopPet):
         if event.type() in (QEvent.Type.Show, QEvent.Type.Hide, QEvent.Type.WindowStateChange):
             if bubble := getattr(self, "bubble", None):
                 bubble.sync_native_visibility()
+            if "thinking" in getattr(self, "buttons", {}):
+                self._sync_thinking_control()
+                self.thinking_geometry_changed.emit()
         return result
 
     def _layout_pet(self):
@@ -834,6 +901,7 @@ class RefinePet(DesktopPet):
 
         if bubble is not None:
             bubble_rect = QRect(MARGIN, y, WIDTH, bubble_height - GAP)
+            self._bubble_rect = bubble_rect
             if bubble._native_panel is None:
                 regions += QRegion(bubble_rect)
             y += bubble_height
@@ -873,6 +941,9 @@ class RefinePet(DesktopPet):
             if QGuiApplication.platformName() not in ("offscreen", "minimal"):
                 self.setMask(regions)
             self._last_geometry = (geometry, regions)
+        if "thinking" in self.buttons:
+            self._sync_thinking_control()
+            self.thinking_geometry_changed.emit()
         self.update()
 
     def _animate(self):

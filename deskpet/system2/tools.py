@@ -77,6 +77,8 @@ class ToolResult:
     outcome: str | None = None
     retryable: bool | None = None
     presentation_receipt: dict | None = None
+    presentation_generation: int | None = None
+    presentation_queued: bool | None = None
     resolved_function: str | None = None
     interruption_level: InterruptionLevel | None = None
 
@@ -857,7 +859,7 @@ class System2ToolExecutor:
             if not new:
                 self._release_proposal_delivery(db, scope, previous.id)
             proposals.save(db, scope, proposal, key=business_key if new else None)
-        delivery_id, denial = self._queue_proposal(
+        delivery_id, denial, queued = self._queue_proposal(
             db, scope, proposal, authority, now, opportunity, semantic, channel, level, request_sound,
         )
         if semantic and denial:
@@ -870,10 +872,13 @@ class System2ToolExecutor:
                               presentation_receipt={"channel": channel, "state": "deferred", "reason": reason},
                               interruption_level=level,
                               message="建议已加入待确认列表，当前无法显示提示。")
-        if delivery_id:
-            level = proposals.delivery(db, scope, delivery_id)["interruption_level"]
+        delivery = proposals.delivery(db, scope, delivery_id) if delivery_id else None
+        if delivery is not None:
+            level = delivery["interruption_level"]
         return ToolResult(call_id, "pending", subject_ref=f"proposal:{proposal.id}",
                           actual_version=proposal.version, delivery_id=delivery_id, view=_model_view(proposal),
+                          presentation_generation=delivery["presentation_generation"] if delivery is not None else None,
+                          presentation_queued=queued if delivery is not None else None,
                           interruption_level=level,
                           message="等待你确认。")
 
@@ -899,23 +904,23 @@ class System2ToolExecutor:
     def _queue_proposal(self, db, scope, proposal, authority, now, opportunity, semantic, channel, level,
                         request_sound):
         if authority.origin == "user" or (not semantic and authority.context_revision is None):
-            return None, None
+            return None, None, False
         valid_until = min(proposal.valid_until, authority.expires_at)
         if not semantic and not proposal.function.startswith("phase.") and authority.observation_valid_until:
             valid_until = min(valid_until, authority.observation_valid_until)
         if valid_until <= now:
-            return None, "EXPIRED_REQUEST"
+            return None, "EXPIRED_REQUEST", False
         bounds = {"context_revision": authority.context_revision, "context_valid_until": valid_until,
                   "observation_cursor": authority.observation_cursor,
                   "observation_generation": authority.observation_generation}
         delivery_id = _stable_id("proposal-delivery", scope, proposal.id, proposal.version, opportunity)
         previous = proposals.delivery(db, scope, delivery_id)
         if previous and previous["state"] != "revoked":
-            return delivery_id, None
+            return delivery_id, None, False
         options = {"recheck_key": delivery_id,
                    "allow_same_work_transition": self._next_focus_bubble(db, proposal, channel, level)} if semantic else {}
         if not self.scheduler.authorize_proposal(**bounds, now=now, db=db, **options):
-            return None, "STALE_CONTEXT"
+            return None, "STALE_CONTEXT", False
         route_binding = self._proposal_route_binding(db) if semantic else None
         proposals.enqueue(db, scope, proposal, delivery_id=delivery_id, opportunity_id="",
                           context_revision=authority.context_revision or 0, valid_until=valid_until,
@@ -923,7 +928,7 @@ class System2ToolExecutor:
                           observation_generation=authority.observation_generation,
                           channel=channel, route_binding=route_binding, interruption_level=level,
                           request_sound=request_sound)
-        return delivery_id, None
+        return delivery_id, None, True
 
     def _proposal_route_binding(self, db):
         route = self.routes._get(db, SYSTEM2)
@@ -1111,8 +1116,9 @@ class System2ToolExecutor:
             if not self._matching_lease(row, generation) or row["state"] not in {"permitted", "unknown"}:
                 return False
             if displayed:
-                proposals.set_delivery(db, scope, delivery_id, "displayed")
-                self._proposal_contact(db, row, self.now(), exposure="painted")
+                painted_at = self.now()
+                proposals.set_delivery(db, scope, delivery_id, "displayed", painted_at=painted_at)
+                self._proposal_contact(db, row, painted_at, exposure="painted")
             else:
                 self._revoke_presentation(db, scope, delivery_id)
             return True

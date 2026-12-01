@@ -8,6 +8,7 @@ from threading import Lock, Thread
 from .admission import json_text, stable_id, timestamp
 from .jev_api import JevClient, JevResult, jev_shadow_requested, load_jev_settings
 from .jev_projection import JevReview, capture_jev_review, project_jev_snapshot
+from .protocol import publish_thinking
 from .scheduler import TICK_INTERVAL
 
 
@@ -20,6 +21,17 @@ _DECISIONS = {
 }
 _ALREADY_HANDLED = {"no_candidate", "pending_offer"}
 _MIN_DEFER_CONFIDENCE = 0.8
+_TRACE_STATUSES = {
+    "not_applicable", "disabled", "bypassed", "unavailable", "discarded", "local_error", "ok",
+    "cancelled", "timeout", "http_error", "transport_error", "invalid_response", "invalid_request", "client_error",
+}
+_TRACE_REASONS = _TRACE_STATUSES | {
+    "user_event", "event_wake", "scheduler_unsupported", "tick_expired", "shadow_busy", "context_changed",
+    "priority_wake", "deadline_near", "background_suspended", "observation_unavailable", "non_periodic",
+    "schedule_unavailable", "phase_unavailable", "candidate_unavailable", "candidate_truncated",
+    "feedback_unavailable", "evidence_incomplete", "state_too_large", "model_wake",
+    "low_confidence", "defer_cap", "no_candidate", "pending_offer", "unchanged_snapshot", "model_defer",
+}
 
 
 def is_pure_tick(event: dict) -> bool:
@@ -78,7 +90,7 @@ class JevShadow:
     _slots = set()
     _slots_lock = Lock()
 
-    def __init__(self, store, clock, capture, stopping, *, settings_provider=None, client=None):
+    def __init__(self, store, clock, capture, stopping, *, settings_provider=None, client=None, thinking=None):
         self._store = store
         self._clock = clock
         self._capture = capture
@@ -86,6 +98,7 @@ class JevShadow:
         self._settings_provider = settings_provider or load_jev_settings
         self._requested = jev_shadow_requested if settings_provider is None else lambda: True
         self._client = client if client is not None else JevClient()
+        self._thinking = thinking
         self._slot = self._store.path, self._store.scope
         self._epoch = 0
 
@@ -103,23 +116,54 @@ class JevShadow:
             log.info("Jev real review capture failed (%s)", type(exc).__name__)
             return None
 
+    def report(self, admission, status, reason, record=None):
+        if self._thinking is None:
+            return
+        jev = {
+            "mode": "shadow",
+            "status": status if isinstance(status, str) and status in _TRACE_STATUSES else "local_error",
+            "host_reason": reason if isinstance(reason, str) and reason in _TRACE_REASONS else "local_error",
+        }
+        if record is not None:
+            sent = record.get("sent_at") is not None
+            jev["requested"] = sent
+            if (choice := record.get("host_choice")) in (_WAKE, _DEFER):
+                jev["host_choice"] = choice
+            if sent:
+                if (choice := record.get("model_choice")) in (_WAKE, _DEFER):
+                    jev["model_choice"] = choice
+                for key, upper in (("confidence", 1), ("latency_ms", 300_000)):
+                    value = record.get(key)
+                    if type(value) in (int, float) and 0 <= value <= upper:
+                        jev[key] = value
+        publish_thinking(self._thinking, admission.admission_id, "jev_finished", jev=jev)
+
     def start(self, admission, now):
-        if not self._requested() or not is_pure_tick(admission.event):
+        if not is_pure_tick(admission.event):
+            self.report(admission, "not_applicable", "event_wake")
+            return
+        if not self._requested():
+            self.report(admission, "disabled", "disabled")
             return
         tick_at = datetime.fromisoformat(admission.event["wakes"][0]["at"])
         if not tick_at <= now < tick_at + TICK_INTERVAL:
+            self.report(admission, "bypassed", "tick_expired")
             return
         with self._slots_lock:
-            if self._slot in self._slots or self._stopping.is_set():
-                return
-            self._slots.add(self._slot)
+            available = self._slot not in self._slots and not self._stopping.is_set()
+            if available:
+                self._slots.add(self._slot)
             epoch = self._epoch
+        if not available:
+            self.report(admission, "bypassed", "shadow_busy")
+            return
         try:
             Thread(target=self._run, args=(admission, tick_at, now, epoch), name="mochi-jev-shadow", daemon=True).start()
         except RuntimeError:
             with self._slots_lock:
                 self._slots.discard(self._slot)
             log.info("Jev shadow worker could not start")
+            self.report(admission, "local_error", "local_error")
 
     def _current(self, admission, epoch):
         with self._slots_lock:
@@ -144,15 +188,20 @@ class JevShadow:
             try:
                 settings = self._settings_provider()
                 if not settings.enabled:
+                    self.report(admission, "disabled", "disabled")
                     return
+                publish_thinking(self._thinking, admission.admission_id, "jev_started",
+                                 jev={"mode": "shadow", "status": "started"})
                 self._evaluate(admission, tick_at, epoch, settings, record)
             except Exception as exc:
                 log.info("Jev shadow worker failed (%s)", type(exc).__name__)
                 record.update(status="local_error", host_choice=_WAKE, host_reason="local_error")
             record["completed_at"] = timestamp(self._clock.wall_now())
             self._save(record)
+            self.report(admission, record["status"], record["host_reason"], record)
         except Exception as exc:
             log.info("Jev shadow record unavailable (%s)", type(exc).__name__)
+            self.report(admission, "local_error", "local_error")
         finally:
             with self._slots_lock:
                 self._slots.discard(self._slot)

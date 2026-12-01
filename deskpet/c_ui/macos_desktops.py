@@ -1,4 +1,4 @@
-"""Native macOS placement for the pet and its focus bubble."""
+"""Native macOS placement for the pet and its companion panels."""
 from __future__ import annotations
 
 from functools import cache
@@ -29,17 +29,31 @@ def _focus_bubble_view_class():
     return MochiFocusBubbleContentView
 
 
-class MacFocusBubblePanel:
-    """Host the Qt bubble in a Cocoa panel configured for inactive clicks."""
+@cache
+def _no_key_panel_class():
+    from AppKit import NSPanel
 
-    def __init__(self, bubble):
+    class MochiReadOnlyPanel(NSPanel):
+        def canBecomeKeyWindow(self):
+            return False
+
+    return MochiReadOnlyPanel
+
+
+class MacFocusBubblePanel:
+    """Host Qt controls in a Cocoa panel configured for inactive clicks."""
+
+    def __init__(self, bubble, *, allow_key=True, title=None, over_pet=False):
         import AppKit
         import objc
 
         self._pet_view = objc.objc_object(c_void_p=int(bubble.parentWidget().winId()))
         pet_window = self._pet_view.window()
         # AppKit registers the nonactivation style with WindowServer at creation.
-        self._panel = AppKit.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+        self._allow_key = allow_key
+        self._level_offset = int(over_pet)
+        panel_class = AppKit.NSPanel if allow_key else _no_key_panel_class()
+        self._panel = panel_class.alloc().initWithContentRect_styleMask_backing_defer_(
             AppKit.NSMakeRect(0, 0, 1, 1),
             AppKit.NSWindowStyleMaskBorderless | AppKit.NSWindowStyleMaskNonactivatingPanel,
             AppKit.NSBackingStoreBuffered, False,
@@ -51,7 +65,9 @@ class MacFocusBubblePanel:
         self._panel.setHidesOnDeactivate_(False)
         self._panel.setBecomesKeyOnlyIfNeeded_(True)
         self._panel.setCollectionBehavior_(pet_window.collectionBehavior())
-        self._panel.setLevel_(pet_window.level())
+        self._panel.setLevel_(pet_window.level() + self._level_offset)
+        if title:
+            self._panel.setTitle_(title)
 
         # Qt uses the foreign view's origin for screen coordinates, including AX frames.
         # A flipped view keeps that origin at the top-left corner.
@@ -69,10 +85,18 @@ class MacFocusBubblePanel:
         self._panel.close()
 
     def place(self, rect):
+        pet_window = self._pet_view.window()
+        if not self._allow_key:
+            # The desktop follower can configure Spaces after the toolbar is created.
+            if self._panel.collectionBehavior() != pet_window.collectionBehavior():
+                self._panel.setCollectionBehavior_(pet_window.collectionBehavior())
+            level = pet_window.level() + self._level_offset
+            if self._panel.level() != level:
+                self._panel.setLevel_(level)
         local = self._pet_view.convertRect_toView_(
             ((rect.x(), rect.y()), (rect.width(), rect.height())), None,
         )
-        frame = self._pet_view.window().convertRectToScreen_(local)
+        frame = pet_window.convertRectToScreen_(local)
         if self._panel.frame() != frame:
             self._panel.setFrame_display_(frame, True)
 
@@ -117,6 +141,7 @@ class MacDesktopFollower:
         self.timer.timeout.connect(self.update)
         self.timer.start()
         self.update()
+        pet._layout_pet()
 
     def _focused_screen(self):
         app = self.workspace.frontmostApplication()

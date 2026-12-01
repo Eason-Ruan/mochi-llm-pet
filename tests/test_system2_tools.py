@@ -312,12 +312,16 @@ def test_semantic_proposal_works_without_observation_or_slot_and_records_paint(b
     business.auto_adjust()
     offer = business.command("proposal.offer", _offer(), "semantic-offer", origin="agent")
     assert offer.outcome == "pending_display"
+    assert (offer.presentation_generation, offer.presentation_queued) == (1, True)
     assert not business.scheduler.snapshot(business.clock.wall_now())["recent_contacts"]
     gateway = business.gateway()
     assert gateway.permit_presentation(offer.delivery_id)["id"] == offer.view["id"]
     assert gateway.ack_presentation(offer.delivery_id, displayed=True)
     receipt = gateway.get_result("semantic-offer")
     assert receipt.outcome == "shown"
+    assert (receipt.presentation_generation, receipt.presentation_queued) == (1, True)
+    with gateway._transaction() as db:
+        assert proposals.delivery(db, "default", offer.delivery_id)["painted_at"] == business.clock.wall_now().isoformat()
     assert receipt.presentation_receipt == {
         "delivery_id": offer.delivery_id, "channel": "pet_card", "state": "displayed",
     }

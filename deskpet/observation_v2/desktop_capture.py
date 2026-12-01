@@ -12,6 +12,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
+from deskpet.desktop_profile import THINKING_WINDOW_TITLE
+
 from .activity import (
     _SENSITIVE_TITLE_WORDS, ActivitySample, _app_excluded, _domain_excluded, _excluded_app_rules, _excluded_domain_rules,
     _is_browser, _mac_frontmost_application, _mac_session, _mochi_process, _page_domain, _private_title,
@@ -589,6 +591,20 @@ def _capture_macos(sample: ActivitySample, app_rules: tuple[str, ...], domain_ru
     return FilteredDesktopCapture(captured_at, jpeg, first_label != "Active display")
 
 
+def _mochi_capture_exclusions(content) -> tuple[list, list]:
+    applications = [app for app in content.applications() if _mochi_process(app.processID())]
+    if not applications:
+        return [], []
+    pids = {app.processID() for app in applications}
+    exceptions = []
+    for window in content.windows():
+        if window.title() != THINKING_WINDOW_TITLE:
+            owner = window.owningApplication()
+            if owner is not None and owner.processID() in pids:
+                exceptions.append(window)
+    return applications, exceptions
+
+
 def _capture_unfiltered_macos(session_id: str) -> FilteredDesktopCapture:
     import AppKit
     import Quartz
@@ -602,12 +618,18 @@ def _capture_unfiltered_macos(session_id: str) -> FilteredDesktopCapture:
 
     content = _shareable_content(SCShareableContent, exclude_desktop=False, reason=_UNFILTERED_UNAVAILABLE)
     displays = _display_inventory(content, Quartz)
+    own_apps, own_windows = _mochi_capture_exclusions(content)
     ordered, sizes, columns, first_label = _layout(displays, None)
     requests = []
     for display, size in zip(ordered, sizes, strict=True):
-        # ScreenCaptureKit's display exclusion initializer includes the desktop,
-        # Dock and menu bar. An empty exclusion list keeps all shareable windows.
-        filter_ = SCContentFilter.alloc().initWithDisplay_excludingWindows_(display.native, [])
+        # An app exclusion also covers a Thinking window that opens only after
+        # this inventory. Keep the other already known Mochi windows visible.
+        if own_apps:
+            filter_ = SCContentFilter.alloc().initWithDisplay_excludingApplications_exceptingWindows_(
+                display.native, own_apps, own_windows,
+            )
+        else:
+            filter_ = SCContentFilter.alloc().initWithDisplay_excludingWindows_(display.native, [])
         if filter_ is None:
             raise DesktopCaptureRestricted("The display capture could not be configured", reason=_UNFILTERED_UNAVAILABLE)
         config = _display_configuration(SCStreamConfiguration, size)

@@ -37,6 +37,7 @@ _PRIVATE_FIELDS = {
     "document_name", "document_source", "document_local_sources", "document_cloud_sources", "document_change",
     "scene_elements", "visible_changes", "visual_observations", "current_context", "last_observed_activity",
     "history_1h", "capture_health", "activity_windows", "focus_evidence_2m", "representative_summaries",
+    "presentation_generation", "presentation_queued",
 }
 
 
@@ -519,3 +520,39 @@ def project_tool_result(name: str, value: dict, *, share: bool, document_sources
                     projected = {k: v for k, v in projected.items() if k in {"as_of", "activity_windows"}}
                 result[key] = projected
     return result
+
+
+def observation_read_coverage(result: dict, *, historical: bool) -> str:
+    """Describe only the presence of Observation evidence in a projected tool result."""
+    has_current = has_history = False
+    for key in ("view", "data"):
+        view = result.get(key)
+        if not isinstance(view, dict):
+            continue
+        sample = view.get("current")
+        sample_present = isinstance(sample, dict) and bool(_stamp(sample.get("observed_at")))
+        has_current |= sample_present and not historical and view.get("current_status") == "fresh"
+        has_history |= sample_present and historical
+        last = view.get("last_observed_activity")
+        if isinstance(last, dict) and _stamp(last.get("observed_at")) and last.get("relation") == "previous":
+            has_history = True
+        for section in ("history", "history_1h"):
+            history = view.get(section)
+            if isinstance(history, dict):
+                has_history |= any(_stamp(item.get("observed_at")) for item in _items(history.get("recent"), 3))
+                has_history |= any(
+                    _stamp(item.get("first_observed_at")) and _stamp(item.get("last_observed_at"))
+                    for item in _items(history.get("segments"), 8)
+                )
+        windows = view.get("activity_windows")
+        if isinstance(windows, dict):
+            for window in windows.values():
+                seconds = window.get("seconds") if isinstance(window, dict) else None
+                if isinstance(seconds, dict):
+                    duration, unobserved = window.get("duration_s"), seconds.get("unobserved")
+                    has_history |= type(duration) in (int, float) and type(unobserved) in (int, float) and duration > unobserved
+    if has_current and has_history:
+        return "current_and_history"
+    if has_current:
+        return "current"
+    return "history" if has_history else "empty"
