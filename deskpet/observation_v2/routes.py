@@ -225,7 +225,9 @@ class ObservationCloudSettings:
             connection.execute("BEGIN IMMEDIATE")
             yield connection
 
-    def snapshot(self, role: Role) -> CloudRouteSnapshot:
+    def snapshot(self, role: Role, *, db: sqlite3.Connection | None = None) -> CloudRouteSnapshot:
+        if db is not None:
+            return self._get(db, role)
         with closing(self._connect()) as connection:
             return self._get(connection, role)
 

@@ -14,6 +14,7 @@ from deskpet.observation_v2.state import _KINDS, _REASONS
 from deskpet.observation_v2.vision import validated_scene_elements, validated_visible_changes
 
 from .contact_history import CONTACT_LIMIT, PROPOSAL_LIFECYCLES
+from .timing_context import REMINDER_TIMES, VAGUE_DELAY
 
 _CONTEXT_FIELDS = {
     "as_of", "timezone", "trigger_reasons", "items", "habits", "eligible_items", "current_phase",
@@ -309,7 +310,8 @@ def _contact(value: dict) -> dict:
     return result
 
 
-def include_candidate_timing_context(value: dict, result: dict, *, share: bool) -> None:
+def include_candidate_timing_context(value: dict, result: dict, *, share: bool,
+                                     approved_contexts: frozenset[tuple[str, str]] = frozenset()) -> None:
     for field in ("eligible_items", "recheck_items"):
         candidates, projected = value.get(field), result.get(field)
         if not isinstance(candidates, (list, tuple)) or not isinstance(projected, list):
@@ -318,16 +320,20 @@ def include_candidate_timing_context(value: dict, result: dict, *, share: bool) 
             rule = original.get("rule") if isinstance(original, dict) else None
             target = sanitized.get("rule") if isinstance(sanitized, dict) else None
             if isinstance(rule, dict) and isinstance(target, dict) and isinstance(text := rule.get("timing_context"), str):
+                if text == VAGUE_DELAY and any(rule.get(key) for key in REMINDER_TIMES):
+                    continue
                 if text.strip() and len(text) <= REMINDER_TIMING_CONTEXT_LIMIT:
                     target["has_timing_context"] = True
-                    if share:
+                    occurrence = original.get("occurrence_id")
+                    if share or (isinstance(occurrence, str) and (occurrence, text) in approved_contexts):
                         target["timing_context"] = text.strip()
 
 
 def project_context(value: dict, *, share: bool, document_sources: tuple[str, ...] = (),
-                    windows: tuple[str, ...] = (), focus_evidence: bool = False) -> dict:
+                    windows: tuple[str, ...] = (), focus_evidence: bool = False,
+                    host_projected_timing_context: bool = False) -> dict:
     result = {key: _clean(data) for key, data in value.items() if key in _CONTEXT_FIELDS}
-    include_candidate_timing_context(value, result, share=share)
+    include_candidate_timing_context(value, result, share=share or host_projected_timing_context)
     if "recent_contacts" in value:
         result["recent_contacts"] = [_contact(item) for item in _items(value["recent_contacts"], CONTACT_LIMIT)]
     current = value.get("current")
@@ -451,7 +457,8 @@ def _deduplicate_wake_data(data: dict) -> None:
 
 
 def project_input(payload: dict, *, share: bool, document_sources: tuple[str, ...] = (),
-                  origin: str | None = None, selection=None) -> tuple[str | None, dict]:
+                  origin: str | None = None, selection=None,
+                  host_projected_timing_context: bool = False) -> tuple[str | None, dict]:
     context = payload.get("context")
     data = {key: _clean(payload[key]) for key in ("event", "grants") if key in payload}
     origin = _enum(origin or payload.get("origin"), {"user", "background"}, None)
@@ -465,7 +472,8 @@ def project_input(payload: dict, *, share: bool, document_sources: tuple[str, ..
         data["event"].pop("wakes", None)
     data["context"] = (project_context(context, share=share, document_sources=document_sources,
                                        windows=("last_15m",) if split and selection.activity_15m else (),
-                                       focus_evidence=split and selection.focus_evidence_2m)
+                                       focus_evidence=split and selection.focus_evidence_2m,
+                                       host_projected_timing_context=host_projected_timing_context and origin == "background")
                        if isinstance(context, dict) else {})
     if split:
         fields = _initial_fields(selection)
@@ -489,7 +497,8 @@ def project_business_result(value: dict) -> dict:
 
 
 def project_tool_result(name: str, value: dict, *, share: bool, document_sources: tuple[str, ...] = (),
-                        args: dict | None = None, include_aggregates: bool = True) -> dict:
+                        args: dict | None = None, include_aggregates: bool = True,
+                        host_projected_timing_context: bool = False) -> dict:
     result = project_business_result(value)
     if name in {"context_read", "context.read"}:
         for key in ("view", "data"):
@@ -498,7 +507,8 @@ def project_tool_result(name: str, value: dict, *, share: bool, document_sources
                 requested = request.get("activity_window")
                 windows = _requested_windows(request, view) if include_aggregates else ()
                 projected = project_context(view, share=share, document_sources=document_sources,
-                                            windows=windows)
+                                            windows=windows, host_projected_timing_context=host_projected_timing_context
+                                            and not request.get("as_of"))
                 if requested and include_aggregates:
                     projected = {k: v for k, v in projected.items() if k in {"as_of", "activity_windows"}}
                 result[key] = projected

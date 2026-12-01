@@ -384,7 +384,8 @@ class System2ToolExecutor:
         payload = {key: value for key, value in args.items() if key != "expected_version"}
         snoozed_at = authority.created_at if function == "reminder.snooze" and authority.origin == "user" else None
         outcome = self.items.execute(function, payload, command_id=call_id, expected_version=expected,
-                                     db=db, snoozed_at=snoozed_at)
+                                     db=db, snoozed_at=snoozed_at, user_scope=authority.user_scope,
+                                     timing_context_binding=authority.timing_context_binding)
         return self._from_outcome(call_id, function, outcome)
 
     @staticmethod

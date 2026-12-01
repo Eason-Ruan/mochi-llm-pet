@@ -11,6 +11,7 @@ from deskpet.c_ui.desktop_system2 import DesktopSystem2
 from deskpet.c_ui.presentation import DesktopPresentation
 from deskpet.c_ui.refine_conversation_store import ConversationStore
 from deskpet.observation_v2.routes import SYSTEM2, CloudRoute
+from deskpet.system2.admission import authorize_tool
 from deskpet.system2.host import System2Host
 from deskpet.system2.semantic_policy import background_grants
 from deskpet.system2.protocol import EngineReply
@@ -112,6 +113,118 @@ def test_user_timing_condition_is_stored_and_shared_only_with_candidate_context(
             assert candidate["rule"].get("timing_context") == (condition if shared else None)
             assert all("timing_context" not in item["rule"] for item in projected["context"]["items"])
         assert not business.tasks.delivery.commands
+    finally:
+        host.close()
+
+
+@pytest.mark.parametrize("changed", [None, "route", "consent", "lock", "lock_during_write"])
+def test_verified_chat_timing_condition_is_scoped_to_its_candidate_and_recipient(business, changed):
+    routes = business.settings.routes
+    service = CloudRoute("openai_compatible", "https://test.example/v1", "test-model", "Test")
+    route = routes.record_result(routes.configure(SYSTEM2, service), probe=True)
+    condition = "等我开完会"
+    manual_condition = "等我离开公司"
+    create_reminder(business, "手动提醒", timing_context=manual_condition)
+    locked = False
+    business.scheduler.lock_probe = lambda: locked
+    results = []
+    later_grants = []
+
+    def lock_at_authorization(db, function, args, authority, *, now):
+        nonlocal locked
+        if function == "reminder.present":
+            locked = True
+        return authorize_tool(db, function, args, authority, now=now)
+
+    def turn(data, invoke):
+        nonlocal locked
+        if data["origin"] == "user":
+            result = invoke("item_create", "condition", {
+                "type": "reminder", "title": "收衣服", "reminder_rule": {"timing_context": condition},
+            })
+            assert result["status"] == "applied"
+            assert "timing_context" not in result["view"]["rule"]
+            return
+        candidates = {item["title"]: item for item in data["context"]["eligible_items"]}
+        chat, manual = candidates["收衣服"], candidates["手动提醒"]
+        if results:
+            assert chat["rule"]["has_timing_context"] is True and "timing_context" not in chat["rule"]
+            later_grants.append(data["grants"].get("reminder.present"))
+            return
+        assert chat["rule"]["timing_context"] == condition
+        assert manual["rule"]["has_timing_context"] is True and "timing_context" not in manual["rule"]
+        assert data["grants"]["reminder.present"]["occurrences"] == [chat["occurrence_id"]]
+        if changed == "route":
+            replacement = CloudRoute("openai_compatible", "https://other.example/v1", "test-model", "Other")
+            routes.record_result(routes.configure(SYSTEM2, replacement, expected=route), probe=True)
+        elif changed == "consent":
+            enabled = routes.set_permission(SYSTEM2, True, expected=route)
+            routes.set_permission(SYSTEM2, False, expected=enabled)
+        elif changed == "lock":
+            locked = True
+        for options in ({}, {"as_of": data["context"]["as_of"]}):
+            view = invoke("context_read", f"refresh-{len(options)}", options)["view"]
+            refreshed = next(item for item in view["eligible_items"] if item["title"] == "收衣服")
+            assert refreshed["rule"]["has_timing_context"] is True
+            assert refreshed["rule"].get("timing_context") == (
+                condition if not options and changed in (None, "lock_during_write") else None
+            )
+        results.append(invoke("reminder_present", "present", {
+            "occurrence_ids": [chat["occurrence_id"]], "reason_code": "meeting_ended",
+            "presentation": {"level": "passive"},
+        }))
+
+    host = host_for(business, turn)
+    try:
+        if changed == "lock_during_write":
+            host.gateway.authorization = lock_at_authorization
+        host.submit_user(condition + "提醒我收衣服", event_id="chat-condition")
+        assert host.pump()
+        business.scheduler.poll()
+        assert host.pump()
+        result, = results
+        assert result["status"] == ("applied" if changed is None else "rejected")
+        if changed == "lock_during_write":
+            assert result["error_code"] == "MODEL_AUTHORIZATION_CHANGED"
+        elif changed is not None:
+            assert result["error_code"] == "NOT_AUTHORIZED"
+        assert bool(business.scheduler.passive_reminders(business.clock.wall_now())) is (changed is None)
+        if changed in ("route", "consent"):
+            business.clock.advance(60)
+            business.scheduler.poll()
+            assert host.pump() and later_grants == [None]
+    finally:
+        host.close()
+
+
+def test_vague_delay_uses_time_bounds_and_ignores_the_legacy_misclassification(business):
+    now = business.clock.wall_now()
+    legacy = create_reminder(business, "历史提醒", remind_after=now.isoformat(),
+                             remind_by=(now + timedelta(minutes=5)).isoformat(), timing_context="一会儿")
+    results = []
+
+    def turn(data, invoke):
+        if data["origin"] == "background":
+            candidate, = data["context"]["eligible_items"]
+            assert candidate["id"] == legacy["id"]
+            assert "has_timing_context" not in candidate["rule"]
+            assert data["grants"]["reminder.present"]["occurrences"] == [legacy["occurrence"]["id"]]
+            return
+        for call_id, rule in (("condition-only", {"timing_context": "一会儿"}),
+                              ("with-target", {"timing_context": "一会儿", "target_offset_s": 120})):
+            results.append(invoke("item_create", call_id, {"type": "reminder", "title": "喝水", "reminder_rule": rule}))
+
+    host = host_for(business, turn)
+    try:
+        host.submit_user("提醒我一会儿喝水", event_id="vague-delay")
+        assert host.pump()
+        assert results[0]["error_code"] == "INVALID_ARGUMENT" and results[1]["status"] == "applied"
+        new = next(item for item in business.items.list() if item["title"] == "喝水")
+        assert datetime.fromisoformat(new["rule"]["target_at"]) == now + timedelta(minutes=2)
+        assert "timing_context" not in new["rule"]
+        business.scheduler.poll()
+        assert host.pump()
+        assert business.items.get(legacy["id"])["rule"]["timing_context"] == "一会儿"
     finally:
         host.close()
 

@@ -51,7 +51,9 @@ class ReminderRuleInput(Model):
     window_open_at: AwareDatetime | None = None
     window_close_at: AwareDatetime | None = None
     timing_context: ReminderTimingContext | None = Field(default=None, description=(
-        "A short verbatim clause from the current user's message specifying a situational timing constraint. "
+        "A short verbatim clause from the current user's message specifying an event or state that affects when to remind, "
+        "such as ‘等我开完会’ (after my meeting ends). Use a flexible target time for an approximate delay such as "
+        "‘一会儿’ (in a bit). "
         "Use null to remove a previous constraint. Omit when the user has supplied no change to it."
     ))
     sound: StrictBool | None = Field(default=None, description=(
@@ -246,8 +248,10 @@ _register("settings.get", "Read default preferences, a named habit, or the curre
 _register("settings.update", "Change default preferences, a named habit, or the current phase.",
           scope=(Scope, ...), id=(Identifier | None, None),
           patch=(SettingsPatch | HabitPatch | AdjustInput, ...), **VersionFields)
-_register("pet.present", "Request a temporary desktop pet presentation. Use actionable for a silent hint, or "
-          "enhanced for an allowed sound. Passive cues require an actual reminder or proposal.",
+_register("pet.present", "Request a temporary pet hint independent of any existing reminder occurrence. "
+          "Use reminder.present with its occurrence ID for an existing reminder so the user can acknowledge or snooze. "
+          "If that reminder cannot be presented, recheck or leave delivery to the local deadline. "
+          "Use actionable for a silent hint or enhanced for an allowed sound. Passive cues require a reminder or proposal.",
           intent=(Identifier, ...), text=(Annotated[str, Field(min_length=1, max_length=200)] | None, None),
           position_hint=(Literal["stay", "home", "screen_edge"] | None, None),
           animation=(Literal["idle", "look_up", "wave", "approach"] | None, None), sound=(StrictBool | None, None),

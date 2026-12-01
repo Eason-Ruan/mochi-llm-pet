@@ -6,6 +6,7 @@ from datetime import datetime
 from uuid import NAMESPACE_URL, uuid5
 
 from deskpet.contracts import ErrorCode, TaskCommand, TaskDraft, TaskView
+from deskpet.system2.timing_context import condition_digest
 from deskpet.system2.tool_schema import ItemFilter, validate_tool_args
 from deskpet.timezones import resolve_timezone
 
@@ -117,18 +118,21 @@ class ItemService:
             "subject_ref": f"item:{task.task_id}", "view": self._item(result.view, db) if result.view else None,
         }
 
-    def execute(self, function, args, *, command_id, expected_version, db=None, snoozed_at: datetime | None = None):
+    def execute(self, function, args, *, command_id, expected_version, db=None, snoozed_at: datetime | None = None,
+                user_scope="default", timing_context_binding=None):
         """Use an executor-owned business transaction, or commit a standalone local call."""
         if db is not None:
             if not db.in_transaction:
                 raise ValueError("a write transaction is required")
-            return self._execute(db, function, args, command_id, expected_version, snoozed_at)
+            return self._execute(db, function, args, command_id, expected_version, snoozed_at,
+                                 user_scope, timing_context_binding)
         with self.tasks._transaction():
-            result = self._execute(self.tasks._db, function, args, command_id, expected_version, snoozed_at)
+            result = self._execute(self.tasks._db, function, args, command_id, expected_version, snoozed_at,
+                                   user_scope, timing_context_binding)
         self.flush()
         return result
 
-    def _execute(self, db, function, args, command_id, expected_version, snoozed_at):
+    def _execute(self, db, function, args, command_id, expected_version, snoozed_at, user_scope, timing_context_binding):
         if not isinstance(command_id, str) or not command_id.strip():
             return self._rejection(ErrorCode.INVALID_ARGUMENT)
         try:
@@ -148,6 +152,12 @@ class ItemService:
         db.execute("SAVEPOINT item_api_mutation")
         try:
             result = self._apply(db, function, args, command_id, expected_version, snoozed_at)
+            if timing_context_binding is not None and result["status"] == "applied":
+                digest, route_generation, consent_generation = timing_context_binding
+                view = result["view"]
+                if (text := (view["rule"] or {}).get("timing_context")) and condition_digest(text) == digest:
+                    db.execute("INSERT OR REPLACE INTO item_chat_timing_context VALUES (?, ?, ?, ?, ?)",
+                               (view["id"], user_scope, digest, route_generation, consent_generation))
         except (TypeError, ValueError, OverflowError):
             db.execute("ROLLBACK TO item_api_mutation")
             result = self._rejection(ErrorCode.INVALID_ARGUMENT)

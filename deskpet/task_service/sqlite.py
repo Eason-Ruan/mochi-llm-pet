@@ -168,6 +168,11 @@ class SQLiteTaskService:
                     """CREATE TABLE IF NOT EXISTS item_api_commands (
                         id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL
                     )""",
+                    """CREATE TABLE IF NOT EXISTS item_chat_timing_context (
+                        task_id TEXT NOT NULL, user_scope TEXT NOT NULL, clause_digest TEXT NOT NULL,
+                        route_generation INTEGER NOT NULL, consent_generation INTEGER NOT NULL,
+                        PRIMARY KEY(task_id,user_scope)
+                    )""",
                     PRESENTATION_TABLE,
                     "CREATE INDEX IF NOT EXISTS presentation_occurrence ON presentations(task_id, occurrence)",
                     NATIVE_FOLLOWUP_TABLE,
@@ -292,6 +297,9 @@ class SQLiteTaskService:
             updated = core._tasks[task_id]
             if old == updated or not old.draft.reminder_enabled:
                 continue
+            if (not updated.draft.reminder_enabled
+                    or old.draft.timing_context != updated.draft.timing_context):
+                db.execute("DELETE FROM item_chat_timing_context WHERE task_id=?", (task_id,))
             replaced = old.occurrence != updated.occurrence
             if replaced:
                 closed_as = ("snoozed" if updated.last_snoozed_at is not None else

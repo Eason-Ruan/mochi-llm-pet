@@ -88,6 +88,7 @@ class _ActiveTurn:
     expires_at: datetime | None
     source: str
     is_scope_current: Callable[[], bool] | None = None
+    host_projected_timing_context: bool = False
     model_requests: int = 0
     native_turn: int | None = None
     bailian: BailianTurn = field(default_factory=BailianTurn)
@@ -212,6 +213,7 @@ class _Runtime:
         projected = project_tool_result(
             request["name"], value, share=self._share, document_sources=sources,
             args=args, include_aggregates=self._selection is not None,
+            host_projected_timing_context=active.host_projected_timing_context,
         )
         if sources and active.source == "user" and observed_document_names(projected):
             self.document_disclosed = True
@@ -232,8 +234,11 @@ class _Runtime:
             raise CloudRouteError("System 2 requires structured context")
         sources = self._document_sources if (turn.source == "background"
                   and getattr(turn, "observation_document_query", False)) else ()
+        # The host binds this candidate projection to the route checked by this runtime.
+        host_projected_timing_context = (turn.source == "background" and getattr(turn, "model_route", None) is not None)
         utterance, context = project_input(
             payload, share=self._share, document_sources=sources, origin=turn.source, selection=self._selection,
+            host_projected_timing_context=host_projected_timing_context,
         )
         self.document_disclosed = False
         self.last_user_message = utterance
@@ -247,7 +252,7 @@ class _Runtime:
         )
         self._active = _ActiveTurn(
             turn.admission_id, call_tool, allowed, getattr(turn, "expires_at", None),
-            turn.source, getattr(turn, "is_scope_current", None),
+            turn.source, getattr(turn, "is_scope_current", None), host_projected_timing_context,
         )
         self.gateway.last_failure = None
         try:
@@ -550,7 +555,7 @@ class DSHEngine:
                 raise CloudRouteError("Invalid System 2 user or runtime")
             if chat:
                 self.clear_chat_history()
-            snapshot = self._routes.snapshot(SYSTEM2)
+            snapshot = getattr(turn, "model_route", None) or self._routes.snapshot(SYSTEM2)
             runtime = None
             try:
                 runtime = self._select_runtime(turn, snapshot)

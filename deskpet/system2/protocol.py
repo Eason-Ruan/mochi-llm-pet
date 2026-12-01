@@ -9,6 +9,8 @@ from sqlite3 import Connection
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from deskpet.observation_v2.routes import CloudRouteSnapshot
+
     from .prompt import PromptSelection
 
 
@@ -28,6 +30,7 @@ class TurnRequest:
     observation_document_query: bool = False
     prompt_selection: PromptSelection | None = None
     is_scope_current: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
+    model_route: CloudRouteSnapshot | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +61,7 @@ class ToolAuthority:
     proposal_id: str | None = None
     expected_versions: dict[str, int] = field(default_factory=dict)
     check_model_policy: Callable[[Connection], None] | None = field(default=None, repr=False, compare=False)
+    timing_context_binding: tuple[str, int, int] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

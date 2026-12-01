@@ -4,6 +4,7 @@ from deskpet.system2.prompt import (
     PROMPT_CORE, PROMPT_SECTIONS, PROMPT_VERSION, SPLIT_PROMPT_VERSION, SYSTEM_PROMPT, select_prompt,
 )
 from deskpet.system2.semantic_policy import semantic_background_grants
+from deskpet.system2.tool_schema import tool_definitions
 
 
 _ACTIONABLE_PET_CARD = 'presentation={"level":"actionable","channel":"pet_card","sound":false}'
@@ -116,6 +117,18 @@ def test_tick_includes_actual_reminder_candidate_dependencies():
     )
     selection = _background(context, {"kind": "tick", "reason": "tick"})
     assert {"soft_reminder", "window_estimate", "window_open"} <= set(selection.section_names)
+
+
+def test_pet_presentation_keeps_a_withheld_reminder_on_its_occurrence():
+    context = _context(eligible_items=[{"occurrence_id": "drink:1", "rule": {"has_timing_context": True}}])
+    selection = _background(context, {"kind": "tick", "reason": "tick"})
+    assert "reminder.present" not in semantic_background_grants(context)
+    for prompt in (SYSTEM_PROMPT, selection.text):
+        assert "已有提醒轮次只用 reminder.present 展示" in prompt
+        assert "工具或该轮次未获授权时，可预约复查或等待本地准点及最迟兜底" in prompt
+    tool = next(tool for tool in tool_definitions if tool.canonical_name == "pet.present")
+    assert "independent of any existing reminder occurrence" in tool.description
+    assert "acknowledge or snooze" in tool.description
 
 
 @pytest.mark.parametrize(("reason", "kind"), [

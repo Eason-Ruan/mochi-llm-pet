@@ -19,7 +19,7 @@ from deskpet.mocks.clock import RealClock
 from deskpet.observation_v2.context import (
     OBSERVATION_CONTEXT_FIELDS, ObservationContext, ObservationContextReader, project_observation_context,
 )
-from deskpet.observation_v2.routes import SYSTEM2
+from deskpet.observation_v2.routes import SYSTEM2, CloudRouteError
 from deskpet.settings import SettingsStore
 from deskpet.timezones import resolve_timezone
 
@@ -32,6 +32,7 @@ from .jev_shadow import JevShadow, is_pure_tick
 from .prompt import PROMPT_VERSION, SPLIT_PROMPT_VERSION, output_language_instruction, select_prompt
 from .protocol import EngineReply, ToolAuthority, TurnRequest
 from .semantic_policy import background_grants, semantic_background_enabled, text_sharing_allowed
+from .timing_context import condition_digest, verified_route_binding
 from .tool_schema import READ_TOOLS, canonical_tool_name, validate_tool_args
 
 
@@ -266,18 +267,35 @@ def _validate_timing_context(args: dict, utterance: str) -> None:
             _validate_timing_context(value, utterance)
 
 
-def _acts_on_timing_context(name: str, args: dict, context: dict) -> bool:
+def _timing_context_targets(name: str, args: dict, context: dict) -> list[dict]:
     if name == "reminder.present":
         if isinstance(presentation := args.get("presentation"), dict) and presentation.get("level") == "quiet":
-            return False
+            return []
         targets = args["occurrence_ids"]
     elif name == "reminder.recheck" and any(args.get(key) is not None for key in ("window_open_at", "window_close_at")):
         targets = [args["occurrence_id"]]
     else:
-        return False
+        return []
     targets = {ref_id(target) for target in targets}
-    return any((item.get("rule") or {}).get("has_timing_context") is True and ref_id(item.get("occurrence_id")) in targets
-               for key in ("eligible_items", "recheck_items") for item in context[key])
+    return [item for key in ("eligible_items", "recheck_items") for item in context[key]
+            if (item.get("rule") or {}).get("has_timing_context") is True
+            and ref_id(item.get("occurrence_id")) in targets]
+
+
+def _chat_timing_context(name: str, args: dict) -> str | None:
+    if name == "item.create":
+        rule = args.get("reminder_rule")
+    elif name == "item.update":
+        rule = args["patch"].get("reminder_rule")
+    elif name == "reminder.configure":
+        rule = args["rule"]
+    elif name == "proposal.resolve" and args.get("answer") == "accept":
+        amendments = args.get("amendments") or {}
+        patch = amendments.get("patch")
+        rule = patch.get("reminder_rule") if isinstance(patch, dict) else amendments.get("rule")
+    else:
+        return None
+    return rule.get("timing_context") if isinstance(rule, dict) else None
 
 
 def _chat_attempt_target(function: str, args: dict) -> str | None:
@@ -310,6 +328,7 @@ class System2Host:
         self.path = self.settings.path
         if self.settings.user_scope != user_scope:
             raise ValueError("System 2 settings must match the user's scope")
+        self._routes = self.settings.routes
         self.gateway = gateway
         self.scheduler = scheduler
         self.context_reader = context_reader or DesktopObservationInput(
@@ -646,7 +665,11 @@ class System2Host:
         if isinstance(reader, DesktopObservationInput):
             reader = reader.reader
         read = getattr(reader, "read_privacy_marker", None)
-        return read() if read is not None else (None, 0, None)
+        generation, epoch, locked = read() if read is not None else (None, 0, None)
+        lock_probe = getattr(self.scheduler, "lock_probe", None)
+        if locked is not True and lock_probe is not None and lock_probe() is True:
+            locked = True
+        return generation, epoch, locked
 
     def _jev_context(self, admission, as_of):
         if self._background_suspended.is_set():
@@ -713,10 +736,49 @@ class System2Host:
 
     def _shares_background_text(self):
         return semantic_background_enabled() and text_sharing_allowed(
-            self.settings.read(), self.settings.routes.snapshot(SYSTEM2), self._observation_privacy_marker()[2],
+            self.settings.read(), self._routes.snapshot(SYSTEM2), self._observation_privacy_marker()[2],
         )
 
-    def _snapshot(self, admission, as_of, *, catalog=None, **observation_options):
+    def _timing_context_sharing(self, candidates, model_route, *, db):
+        if (not candidates or not semantic_background_enabled() or self._background_suspended.is_set()
+                or self._observation_privacy_marker()[2] is True):
+            return False, frozenset()
+        current = self._routes.snapshot(SYSTEM2, db=db)
+        if (model_route is not None and (current.route_generation, current.consent_generation, current.verified)
+                != (model_route.route_generation, model_route.consent_generation, model_route.verified)):
+            return False, frozenset()
+        if text_sharing_allowed(self.settings.read(db=db), current, False):
+            return True, frozenset()
+        route_binding = verified_route_binding(model_route)
+        if route_binding is None:
+            return False, frozenset()
+        approved = set()
+        for item in candidates:
+            text = item["rule"]["timing_context"]
+            if db.execute("""
+                SELECT 1 FROM item_chat_timing_context WHERE task_id=? AND user_scope=? AND clause_digest=?
+                AND route_generation=? AND consent_generation=?
+            """, (item["id"], self.user_scope, condition_digest(text), *route_binding)).fetchone():
+                approved.add((item["occurrence_id"], text))
+        return False, frozenset(approved)
+
+    def _can_act_on_timing_context(self, candidates, model_route, *, db):
+        if any(not item["rule"].get("timing_context") for item in candidates):
+            return False
+        share, approved = self._timing_context_sharing(candidates, model_route, db=db)
+        return share or all((item["occurrence_id"], item["rule"]["timing_context"]) in approved for item in candidates)
+
+    def _project_timing_context(self, context, projected, model_route):
+        conditions = [item for key in ("eligible_items", "recheck_items") for item in context[key]
+                      if isinstance(item.get("occurrence_id"), str)
+                      and isinstance((item.get("rule") or {}).get("timing_context"), str)]
+        if conditions:
+            with self._store.connect() as db:
+                db.execute("BEGIN")
+                share, approved = self._timing_context_sharing(conditions, model_route, db=db)
+            include_candidate_timing_context(context, projected, share=share, approved_contexts=approved)
+
+    def _snapshot(self, admission, as_of, *, catalog=None, model_route=None, **observation_options):
         schedule = self.scheduler.snapshot(as_of) if self.scheduler is not None else {}
         observation = self._observation(as_of, **observation_options)
         domain = self._business_context(admission, as_of, catalog)
@@ -761,7 +823,7 @@ class System2Host:
         observed_fields = {key: context[key] for key in OBSERVATION_CONTEXT_FIELDS if key in context}
         projected = project_business_result(context) | observed_fields
         if admission.source == "background":
-            include_candidate_timing_context(context, projected, share=self._shares_background_text())
+            self._project_timing_context(context, projected, model_route)
         return projected, schedule
 
     @staticmethod
@@ -796,7 +858,7 @@ class System2Host:
         }
 
     def _call(self, admission, bound, context, grants, name, native_call_id, args, *,
-              step_id=None, check_model_policy=None, catalog=None):
+              step_id=None, check_model_policy=None, catalog=None, model_route=None):
         if (not isinstance(name, str) or not isinstance(native_call_id, str) or not native_call_id
                 or not isinstance(args, dict)):
             return {"call_id": native_call_id, "status": "rejected", "error_code": "INVALID_ARGUMENT"}
@@ -819,9 +881,25 @@ class System2Host:
             invalid_fields = [{"field": "timing", "code": str(exc)}] if semantic else []
         if invalid_fields is not None and not semantic:
             return {"call_id": native_call_id, "status": "rejected", "error_code": "INVALID_ARGUMENT"}
-        if (admission.source == "background" and _acts_on_timing_context(name, args, context)
-                and not self._shares_background_text()):
-            return {"call_id": native_call_id, "status": "rejected", "error_code": "NOT_AUTHORIZED"}
+        conditions = _timing_context_targets(name, args, context) if admission.source == "background" else []
+        if conditions:
+            with self._store.connect() as db:
+                db.execute("BEGIN")
+                if not self._can_act_on_timing_context(conditions, model_route, db=db):
+                    return {"call_id": native_call_id, "status": "rejected", "error_code": "NOT_AUTHORIZED"}
+        timing_binding = None
+        route_binding = verified_route_binding(model_route)
+        if invalid_fields is None and semantic and route_binding is not None and (quote := _chat_timing_context(name, args)):
+            timing_binding = (condition_digest(quote), *route_binding)
+
+        def check_policy(db):
+            if check_model_policy is not None:
+                check_model_policy(db)
+            if conditions and not self._can_act_on_timing_context(conditions, model_route, db=db):
+                raise CloudRouteError("System 2 timing condition authorization changed")
+            if timing_binding is not None:
+                self._routes.check(model_route, db=db)
+
         attempt_target = _chat_attempt_target(name, args) if semantic else None
         command_id, prior = self._store.register_call(
             admission, step_id, native_call_id, name, args, now, validation_error=invalid_fields,
@@ -843,9 +921,10 @@ class System2Host:
             opportunity_id=bound["opportunity_id"],
             proposal_id=(admission.user_intent or {}).get("reply_to_proposal_id"),
             expected_versions=bound["expected_versions"],
-            check_model_policy=check_model_policy,
+            check_model_policy=check_policy if conditions or timing_binding is not None else check_model_policy,
+            timing_context_binding=timing_binding,
         )
-        result = self._execute(name, args, authority, context, admission, catalog)
+        result = self._execute(name, args, authority, context, admission, catalog, model_route)
         if name not in READ_TOOLS:
             result.setdefault("outcome", _tool_outcome(name, result))
         # Observation and other private read views need not survive the turn.
@@ -881,7 +960,7 @@ class System2Host:
             )
         return True
 
-    def _execute(self, name, args, authority, context, admission, catalog):
+    def _execute(self, name, args, authority, context, admission, catalog, model_route):
         try:
             if name == "context.read":
                 query_now = self.clock.wall_now()
@@ -903,10 +982,12 @@ class System2Host:
                                        "include_capture_health": args.get("include_capture_health") is True}
                 if args.get("as_of"):
                     business = {key: val for key, val in context.items() if key not in OBSERVATION_CONTEXT_FIELDS}
-                    view = {**business, **self._observation(at, historical=True, **observation_options),
+                    view = {**project_business_result(business),
+                            **self._observation(at, historical=True, **observation_options),
                             "as_of": at.isoformat()}
                 else:
-                    view, _ = self._snapshot(admission, at, catalog=catalog, **observation_options)
+                    view, _ = self._snapshot(admission, at, catalog=catalog, model_route=model_route,
+                                             **observation_options)
                 if window:
                     windows = view.get("activity_windows", {})
                     view = {"as_of": view["as_of"], "activity_windows": {
@@ -1102,7 +1183,8 @@ class System2Host:
         semantic_background = admission.source == "background" and semantic_background_enabled()
         observation_generation = self.settings.read().observation_generation
         observation_marker = self._observation_privacy_marker()
-        context, schedule = self._snapshot(admission, as_of, document_query=semantic_background)
+        model_route = self._routes.snapshot(SYSTEM2)
+        context, schedule = self._snapshot(admission, as_of, model_route=model_route, document_query=semantic_background)
         if semantic_chat:
             timezone = admission.event.get("timezone", self.timezone)
             intent = {**intent, "requested_at": admission.created_at.astimezone(resolve_timezone(timezone)).isoformat(),
@@ -1176,7 +1258,8 @@ class System2Host:
                             "message": "本轮已发起主动提醒，其他候选可静默处理或安排复查。"}
                 if (needs_refresh and not refreshed and function == "context.read"
                         and isinstance(args, dict) and not args.get("as_of")):
-                    current, current_schedule = self._snapshot(admission, self.clock.wall_now(), catalog=catalog)
+                    current, current_schedule = self._snapshot(admission, self.clock.wall_now(), catalog=catalog,
+                                                               model_route=model_route)
                     new_grants = chat_grants(intent, current) if semantic_chat else background_grants(current)
                     if needs_new_sections(current, new_grants):
                         changed_scope = True
@@ -1187,7 +1270,7 @@ class System2Host:
                              {name: value for name, value in new_grants.items() if name in grants})
                     refreshed = True
                 result = self._call(admission, bound, context, grants, name, call_id, args, step_id=step_id,
-                                    check_model_policy=check_model_policy, catalog=catalog)
+                                    check_model_policy=check_model_policy, catalog=catalog, model_route=model_route)
                 if (semantic_background and selection.version == SPLIT_PROMPT_VERSION and function == "context.read"
                         and not args.get("as_of") and not args.get("activity_window")
                         and isinstance(view := result.get("view"), dict)
@@ -1228,10 +1311,11 @@ class System2Host:
                 "user_intent": intent,
                 "grants": grants,
             }), self.user_scope, selection.version, admission.source, prompt_selection=selection,
-            is_scope_current=lambda: not changed_scope,
+            is_scope_current=lambda: not changed_scope and (
+                admission.source != "background" or not self._background_suspended.is_set()),
             allowed_tools=tuple(sorted(READ_TOOLS | grants.keys())), expires_at=admission.expires_at,
             observation_generation=observation_generation, observation_privacy_marker=observation_marker,
-            observation_document_query=semantic_background,
+            observation_document_query=semantic_background, model_route=model_route,
         )
         failure = None
         try:

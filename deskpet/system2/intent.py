@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .timing_context import REMINDER_TIMES, VAGUE_DELAY
 from .tool_schema import PROPOSABLE_ACTIONS, READ_TOOLS, RELATIVE_TIME_FIELDS, canonical_tool_name
 
 
@@ -71,6 +72,10 @@ def materialize_chat_times(function: str, args: dict, requested_at: datetime, ti
             if isinstance(values.get(key), dict):
                 values[key] = resolve(values[key], rule=key in {"reminder_rule", "rule"})
         if rule:
+            if values.get("timing_context") == VAGUE_DELAY:
+                if not any(values.get(field) for field in REMINDER_TIMES):
+                    raise ValueError("a vague delay needs a reminder time, not timing_context")
+                values.pop("timing_context")
             if provided_zone := values.get("timezone"):
                 try:
                     ZoneInfo(provided_zone)

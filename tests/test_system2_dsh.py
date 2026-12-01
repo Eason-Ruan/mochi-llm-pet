@@ -427,6 +427,45 @@ def test_native_prompt_sections_and_fallback(tmp_path, endpoints, monkeypatch, r
         engine.close()
 
 
+def test_native_background_preserves_only_the_host_projected_condition_for_its_route(tmp_path, endpoints):
+    endpoint = endpoints()
+    settings = SettingsStore(tmp_path / "business.sqlite")
+    route = install_route(settings, endpoint)
+    condition = "AFTER-MY-MEETING-ENDS"
+    private = "PRIVATE-CONDITION-OUTSIDE-CANDIDATES"
+    context = snapshot() | {
+        "eligible_items": [{"id": "chat", "occurrence_id": "chat:1", "rule": {"timing_context": condition}},
+                           {"id": "manual", "occurrence_id": "manual:1", "rule": {"has_timing_context": True}}],
+        "items": [{"id": "manual", "rule": {"timing_context": private}}],
+    }
+    request = turn()
+    request.source = "background"
+    request.model_route = route
+    request.input_json = json.dumps({"context": context})
+
+    def tool_reply(_name, _call_id, _arguments, *, step_id):
+        assert step_id.endswith(":1:1")
+        return {"status": "applied", "view": context}
+
+    engine = DSHEngine(tmp_path, settings=settings, tools=definitions())
+    try:
+        assert engine.run(request, tool_reply).text == RECEIPT
+        assert len(endpoint.requests) == 2
+        for packet in endpoint.requests:
+            wire = json.dumps(packet)
+            assert condition in wire and private not in wire
+            assert all(marker not in wire for marker in (SUMMARY, RECENT, SEGMENT, SAMPLE, FRAME))
+        tool_message, = [msg for msg in endpoint.requests[1]["messages"] if msg["role"] == "tool"]
+        assert json.loads(tool_message["content"])["view"]["eligible_items"][0]["rule"]["timing_context"] == condition
+        replaced = endpoints()
+        install_route(settings, replaced)
+        with pytest.raises(CloudRouteError, match="authorization changed"):
+            engine.run(request, tool_reply)
+        assert not replaced.requests and len(endpoint.requests) == 2
+    finally:
+        engine.close()
+
+
 def test_native_bridge_rejects_unbound_and_mismatched_steps():
     executable = shutil.which("node")
     if executable is None:
