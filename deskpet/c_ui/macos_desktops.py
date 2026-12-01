@@ -1,8 +1,8 @@
-"""Place the one native pet window on the user's display and its active Space."""
+"""Native macOS placement for the pet and its focus bubble."""
 from __future__ import annotations
 
 from PyQt6.QtCore import QPoint, QTimer, Qt
-from PyQt6.QtGui import QCursor, QGuiApplication
+from PyQt6.QtGui import QCursor, QGuiApplication, QWindow
 from PyQt6.QtWidgets import QApplication
 
 
@@ -14,6 +14,59 @@ def relative_anchor(point, source, target, width, height):
         offset(point.x() - source.left(), source.width() - width, target.width() - width),
         offset(point.y() - source.top(), source.height() - height, target.height() - height),
     )
+
+
+class MacFocusBubblePanel:
+    """Host the Qt bubble in a Cocoa panel configured for inactive clicks."""
+
+    def __init__(self, bubble):
+        import AppKit
+        import objc
+
+        self._pet_view = objc.objc_object(c_void_p=int(bubble.parentWidget().winId()))
+        pet_window = self._pet_view.window()
+        # AppKit registers the nonactivation style with WindowServer at creation.
+        self._panel = AppKit.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+            AppKit.NSMakeRect(0, 0, 1, 1),
+            AppKit.NSWindowStyleMaskBorderless | AppKit.NSWindowStyleMaskNonactivatingPanel,
+            AppKit.NSBackingStoreBuffered, False,
+        )
+        self._panel.setReleasedWhenClosed_(False)
+        self._panel.setOpaque_(False)
+        self._panel.setBackgroundColor_(AppKit.NSColor.clearColor())
+        self._panel.setHasShadow_(False)
+        self._panel.setHidesOnDeactivate_(False)
+        self._panel.setBecomesKeyOnlyIfNeeded_(True)
+        self._panel.setCollectionBehavior_(pet_window.collectionBehavior())
+        self._panel.setLevel_(pet_window.level())
+
+        self._host = QWindow.fromWinId(objc.pyobjc_id(self._panel.contentView()))
+        bubble.winId()
+        bubble.windowHandle().setParent(self._host)
+        bubble.move(0, 0)
+        # QWidget emits destroyed before it tears down its own QWindow.
+        bubble.destroyed.connect(lambda: QTimer.singleShot(0, self._close))
+
+    def _close(self):
+        self._host.destroy()
+        self._panel.close()
+
+    def place(self, rect):
+        local = self._pet_view.convertRect_toView_(
+            ((rect.x(), rect.y()), (rect.width(), rect.height())), None,
+        )
+        frame = self._pet_view.window().convertRectToScreen_(local)
+        if self._panel.frame() != frame:
+            self._panel.setFrame_display_(frame, True)
+
+    def set_visible(self, visible):
+        if visible and not self._panel.isVisible():
+            self._panel.orderFrontRegardless()
+        elif not visible and self._panel.isVisible():
+            self._panel.orderOut_(None)
+
+    def is_exposed(self):
+        return self._panel.isVisible() and self._panel.isOnActiveSpace()
 
 
 class MacDesktopFollower:

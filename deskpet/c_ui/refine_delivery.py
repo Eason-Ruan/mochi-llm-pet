@@ -477,6 +477,7 @@ class RefineDeliveryMixin:
             animate=item.kind == "pomodoro",
             before_paint=before_paint,
             answer_labels=labels,
+            preserve_foreground=item.direct_focus,
         )
 
     def _permit_prompt(self, item):

@@ -182,10 +182,16 @@ class _Bubble(QFrame):
         on_painted: Callable[[], bool | None] | None, on_dismiss: Callable[[], None] | None,
         before_paint: Callable[[], bool] | None = None,
         answer_labels: tuple[str, str] | None = None,
+        *, preserve_foreground: bool = False,
     ):
-        super().__init__(pet)
+        use_native_panel = preserve_foreground and QGuiApplication.platformName() == "cocoa"
+        flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowDoesNotAcceptFocus
+                 if use_native_panel else Qt.WindowType.Widget)
+        super().__init__(pet, flags)
         self.setObjectName("refine-bubble")
         self._pet = pet
+        self._native_panel = None
+        self._backing_store_paint = False
         self._on_painted = on_painted
         self._on_answer = on_answer
         self._on_dismiss = on_dismiss
@@ -249,6 +255,26 @@ class _Bubble(QFrame):
         else:
             self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
+        if use_native_panel:
+            from .macos_desktops import MacFocusBubblePanel
+
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+            self._native_panel = MacFocusBubblePanel(self)
+
+    def place(self, rect):
+        if self._native_panel is None:
+            self.setGeometry(rect)
+        else:
+            self.resize(rect.size())
+            self._native_panel.place(rect)
+
+    def sync_native_visibility(self):
+        if self._native_panel is not None:
+            self._native_panel.set_visible(
+                self.isVisible() and self._pet.isVisible() and not self._pet.isMinimized(),
+            )
+
     def _answer(self, value: bool):
         if self._pet.bubble is not self:
             return
@@ -284,21 +310,35 @@ class _Bubble(QFrame):
         else:
             super().keyPressEvent(event)
 
+    def event(self, event):
+        if event.type() == QEvent.Type.UpdateRequest:
+            self._backing_store_paint = True
+            try:
+                return super().event(event)
+            finally:
+                self._backing_store_paint = False
+        return super().event(event)
+
     def paintEvent(self, event):
-        if (self._pet._backing_store_paint and self._before_paint is not None
-                and not self._before_paint()):
+        backing_store_paint = (self._backing_store_paint if self._native_panel is not None
+                               else self._pet._backing_store_paint)
+        if backing_store_paint and self._before_paint is not None and not self._before_paint():
             self.hide()
             return
         _surface(self, 13)
-        if (self._on_painted is not None and self._pet._backing_store_paint
-                and not self._paint_timer.isActive()):
+        if self._on_painted is not None and backing_store_paint and not self._paint_timer.isActive():
             self._paint_timer.start(0)
 
     def showEvent(self, event):
         super().showEvent(event)
+        self.sync_native_visibility()
         if self._on_painted is not None and (QGuiApplication.platformName() not in ("offscreen", "minimal")
                                              or getattr(self._pet, "_synthetic_receipts", False)):
             self._retry_timer.start()
+
+    def hideEvent(self, event):
+        self.sync_native_visibility()
+        super().hideEvent(event)
 
     def _report(self):
         if not self._pet._bubble_exposed(self) or self._on_painted is None:
@@ -681,14 +721,15 @@ class RefinePet(DesktopPet):
         on_dismiss: Callable[[], None] | None = None, animate: bool = False,
         before_paint: Callable[[], bool] | None = None,
         answer_labels: tuple[str, str] | None = None,
+        preserve_foreground: bool = False,
     ) -> None:
         self.clear_bubble()
-        self.bubble = _Bubble(self, text, on_answer, on_painted, on_dismiss, before_paint, answer_labels)
+        self.bubble = _Bubble(self, text, on_answer, on_painted, on_dismiss, before_paint, answer_labels,
+                              preserve_foreground=preserve_foreground)
         self._layout_pet()
         if animate and not self._reduce_motion:
             self._animate_bubble(self.bubble)
         self.bubble.show()
-        self.update(self.bubble.geometry())
 
     def _animate_bubble(self, bubble):
         effect = QGraphicsOpacityEffect(bubble)
@@ -715,10 +756,11 @@ class RefinePet(DesktopPet):
             self._layout_pet()
 
     def _bubble_exposed(self, bubble: _Bubble) -> bool:
-        return bubble is self.bubble and self._widget_exposed(bubble)
+        return (bubble is not None and bubble is self.bubble and self._widget_exposed(bubble)
+                and (bubble._native_panel is None or bubble._native_panel.is_exposed()))
 
     def _widget_exposed(self, widget) -> bool:
-        handle = self.windowHandle()
+        handle = widget.window().windowHandle()
         return (
             (QGuiApplication.platformName() not in ("offscreen", "minimal")
                                        or getattr(self, "_synthetic_receipts", False))
@@ -738,6 +780,9 @@ class RefinePet(DesktopPet):
         result = super().event(event)
         if event.type() == QEvent.Type.LayoutRequest and hasattr(self, "toolbar"):
             self._layout_pet()
+        if event.type() in (QEvent.Type.Show, QEvent.Type.Hide, QEvent.Type.WindowStateChange):
+            if bubble := getattr(self, "bubble", None):
+                bubble.sync_native_visibility()
         return result
 
     def _layout_pet(self):
@@ -756,10 +801,8 @@ class RefinePet(DesktopPet):
         y = MARGIN
         regions = QRegion()
 
-        bubble_height = (
-            max(self.bubble.sizeHint().height(), self.bubble.heightForWidth(WIDTH)) + GAP
-            if self.bubble is not None else 0
-        )
+        bubble = self.bubble
+        bubble_height = max(bubble.sizeHint().height(), bubble.heightForWidth(WIDTH)) + GAP if bubble else 0
         toolbar_height = self.toolbar.height() if self._expanded or self._closing_toolbar else self._expand.height()
         panel_height = 0
         panel_above = False
@@ -788,9 +831,10 @@ class RefinePet(DesktopPet):
                 regions += QRegion(self._panel.geometry())
                 y += panel_height + GAP
 
-        if self.bubble is not None:
-            self.bubble.setGeometry(MARGIN, y, WIDTH, bubble_height - GAP)
-            regions += QRegion(self.bubble.geometry())
+        if bubble is not None:
+            bubble_rect = QRect(MARGIN, y, WIDTH, bubble_height - GAP)
+            if bubble._native_panel is None:
+                regions += QRegion(bubble_rect)
             y += bubble_height
 
         self._cat_area = QRect(MARGIN, y, WIDTH, CAT_HEIGHT)
@@ -822,6 +866,8 @@ class RefinePet(DesktopPet):
             self.setFixedSize(size)
         if self.pos() != QPoint(x, y):
             self.move(x, y)
+        if bubble is not None:
+            bubble.place(bubble_rect)
         if (geometry, regions) != self._last_geometry:
             if QGuiApplication.platformName() not in ("offscreen", "minimal"):
                 self.setMask(regions)
@@ -899,6 +945,11 @@ class RefinePet(DesktopPet):
         menu.addSeparator()
         menu.addAction(tr("退出 Mochi", "Quit Mochi"), self.quit_requested.emit)
         menu.exec(event.globalPos())
+
+    def closeEvent(self, event):
+        if self.bubble is not None and self.bubble._native_panel is not None:
+            self.clear_bubble()
+        super().closeEvent(event)
 
     def activate_for_input(self) -> None:
         self.raise_()

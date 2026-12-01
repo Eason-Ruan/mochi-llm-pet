@@ -6,6 +6,7 @@ from PyQt6.QtCore import QPoint, QRect, Qt
 
 from deskpet.c_ui import macos_desktops as desktops
 from deskpet.c_ui import refine
+from deskpet.c_ui.refine_delivery import Prompt, RefineDeliveryMixin
 
 
 @pytest.mark.parametrize("platform, expected", [("darwin", "1"), ("linux", "")])
@@ -74,3 +75,23 @@ def test_follow_display_changes_and_disconnect(monkeypatch):
     screens.remove(left)
     follower.update()
     assert main.bounds.contains(positions[-1])
+
+
+@pytest.mark.parametrize("direct_focus", [True, False])
+def test_only_direct_focus_proposals_request_a_nonactivating_bubble(direct_focus):
+    shown = []
+    answers = []
+    session = SimpleNamespace(
+        production=True,
+        pet=SimpleNamespace(show_bubble=lambda text, **options: shown.append((text, options))),
+        answer_prompt=answers.append,
+    )
+    item = Prompt("proposal", "Start focusing?", on_answer=answers.append, direct_focus=direct_focus)
+
+    RefineDeliveryMixin._show_prompt(session, item)
+
+    text, options = shown[0]
+    assert text == item.text
+    assert options["preserve_foreground"] is direct_focus
+    options["on_answer"](True)
+    assert answers == [True]
