@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 import json
 
 from deskpet.system2.jev_projection import JevReview, capture_jev_review, project_jev_snapshot
+from deskpet.system2.jev_shadow import jev_cap_key
 
 
 NOW = datetime(2026, 7, 10, 10, tzinfo=UTC)
@@ -29,7 +30,7 @@ def _context(at=NOW, *, frames=None, phase=None, auto=True, cards=True, gaps=Non
         "pending_proposals": [],
         "recent_contacts": [],
         "current_context": {"screen_locked": False},
-        "interruptibility": {"status": "fresh", "current": {"state": "working"}},
+        "interruptibility": {"status": "fresh", "current": {"state": "using"}},
         "last_observed_activity": {**latest, "relation": "current", "scene_observed_at": latest["observed_at"]},
         "activity_windows": {"last_15m": {"from_at": _stamp(at, -900), "to_at": _stamp(at), "seconds": {
             "work": 75, "study": 0, "leisure": 0, "other": 0, "unknown": 10, "unobserved": 815,
@@ -73,7 +74,7 @@ def test_projection_exposes_only_closed_semantic_facts_in_read_only_state():
         "kind": "focus", "state": "running", "begin_at": _stamp(NOW, -90), "goal_summary": "Write a report.",
     }
     assert snapshot.state["activity"] == {
-        "kind": "study", "state": "working", "relation": "current", "scene_observed_at": _stamp(NOW, -10),
+        "kind": "study", "state": "using", "relation": "current", "scene_observed_at": _stamp(NOW, -10),
         "interruptibility_status": "fresh", "summary": "The visible interface includes lecture video.",
     }
     assert snapshot.state["candidates"] == [
@@ -100,12 +101,41 @@ def test_structured_only_retains_current_and_focus_evidence_with_stable_local_di
     withheld = _project(context, share_text=False)
 
     assert withheld.skip_reason is None
+    assert withheld.state["activity"]["state"] == "using"
     assert withheld.state["activity"]["summary"] is None
     assert withheld.state["phase"]["goal_summary"] is None
     assert withheld.state["focus_2m"]["captures"][0]["summary"] is None
     assert withheld.state["focus_2m"]["captures"][0]["activity_kind"] == "work"
     assert withheld.fingerprint == shared.fingerprint
     assert capture_jev_review(context, share_text=False) == shared.review
+
+
+def test_legacy_state_projects_canonically_and_preserves_persisted_digests():
+    context = _context()
+    canonical = _project(context)
+    context["interruptibility"]["current"]["state"] = "working"
+    legacy = _project(context)
+
+    assert legacy == canonical
+    assert legacy.state["activity"]["state"] == "using"
+    # Persisted values from before the rename anchor review, offer and cap continuity.
+    prior_activity = "f6365fc795f0d1d8ce44b66331e91b281dda53ee3e187b79bd0c3eade638f3a1"
+    prior_fingerprint = "ddc2add742f37a82e71dfd2d565dbaefdec1ac4a00a71bf893cad50e11e53938"
+    prior_cap_key = "205639ca61b707bf9651e8d44967fd31d757bcd20c43fb5fc5753c534df38fe2"
+    assert canonical.review.activity == prior_activity
+    assert canonical.fingerprint == prior_fingerprint
+    assert jev_cap_key(canonical) == prior_cap_key
+    assert _project(_context(NOW + timedelta(seconds=30)), legacy.review).local_defer_reason == "unchanged_snapshot"
+
+
+def test_desktop_usage_requires_independent_activity_evidence_for_work():
+    frames = [_frame(NOW - timedelta(seconds=second), kind="leisure", elements=("video player",))
+              for second in (40, 5)]
+    snapshot = _project(_context(frames=frames))
+
+    assert snapshot.state["activity"]["state"] == "using"
+    assert snapshot.state["activity"]["kind"] == "leisure"
+    assert snapshot.state["work_evidence"] == {"sample_count": 0, "span_s": None, "continuous": False}
 
 
 def test_nonallowlisted_goal_and_summary_are_omitted_and_locked_observation_is_unavailable():

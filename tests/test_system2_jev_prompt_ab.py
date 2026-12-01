@@ -40,6 +40,8 @@ def test_reference_ab_uses_same_wire_state_and_restores_deployed_prompt(monkeypa
     }
     assert [payload["state"] for payload in wire["baseline"]] == [payload["state"] for payload in wire["candidate"]]
     for arm in wire:
+        assert jev_api.OBSERVATION_STATE_INSTRUCTIONS in report["prompts"][arm]["instructions"]
+        assert all(payload["state"]["activity"]["state"] == "using" for payload in wire[arm])
         assert all(payload["questions"]["background_action"] == {"type": "choice", **report["prompts"][arm]}
                    for payload in wire[arm])
     assert report["prompts"]["baseline"] == deployed

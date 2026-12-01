@@ -30,7 +30,7 @@ def test_live_gate_obeys_low_confidence_defer_and_caps_only_valid_defer(runtime,
     host = create(client, thinking=lambda run, stage, **fields: stages.append((run, stage, fields)))
 
     for tick in range(10):
-        _tick(business, revision=71 + tick, state="working" if tick % 2 else "available")
+        _tick(business, revision=71 + tick, state="using" if tick % 2 else "available")
         assert host.pump()
         assert not host.pump()
     assert not _background_turns(host)

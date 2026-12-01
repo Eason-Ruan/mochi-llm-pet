@@ -34,7 +34,7 @@ def test_replay_distinguishes_wake_bound_observation_tool_retry_paint_and_finish
     observation = SimpleNamespace(
         read_privacy_marker=lambda: tuple(marker),
         read_realtime_head=lambda *_, **__: RealtimeHead(
-            Observation("work", "working", "Private document title", (), start + timedelta(seconds=15), None, 2),
+            Observation("work", "using", "Private document title", (), start + timedelta(seconds=15), None, 2),
             "fresh", 2, "producer-1",
         ),
     )
@@ -58,7 +58,7 @@ def test_replay_distinguishes_wake_bound_observation_tool_retry_paint_and_finish
     trace.record("run", "claimed", source="background", reasons=["focus_suggestion", "SECRET"],
                  event_wall_at=claimed_at, event_monotonic_s=4.0)
     trace.record("run", "observation_bound", initial_observation={
-        "observed_at": start, "activity_kind": "work", "state": "available", "producer_generation": "producer-1",
+        "observed_at": start, "activity_kind": "leisure", "state": "working", "producer_generation": "producer-1",
         "cursor": 1, "policy_generation": 0, "lock_epoch": 0, "summary": "SECRET",
     })
     trace.record("run", "model_requested", step=1, prompt="SECRET")
@@ -96,6 +96,8 @@ def test_replay_distinguishes_wake_bound_observation_tool_retry_paint_and_finish
     reading = next(event for event in run["events"] if event.get("observation_read"))
     assert (reading["observation_read"], reading["elapsed_ms"]) == ("current_and_history", 13_000)
     assert run["initial_observation"]["observed_at"] == timestamp(start)
+    assert run["initial_observation"]["state"] == "using"
+    assert run["initial_observation"]["activity_kind"] == "leisure"
     assert pending["observation"]["observed_at"] == timestamp(start + timedelta(seconds=15))
     assert run["started_at"] == timestamp(claimed_at)
     assert run["jev"]["status"] == "not_applicable"
@@ -238,6 +240,7 @@ def test_shadow_defer_does_not_skip_run_and_legacy_completion_is_a_separate_poin
     reader = _reader(path, clock, settings, ThinkingTrace(clock))
     run, = reader.snapshot()["runs"]
     assert (run["stage"], run["outcome"], run["ended_at"]) == ("finished", "deferred", None)
+    assert run["reason_code"] == "using"
     assert run["model_reviewed_at"] == timestamp(reviewed_at)
     assert run["next_check_at"] == timestamp(at + timedelta(seconds=82))
     assert (run["jev"]["mode"], run["jev"]["model_choice"], run["jev"]["confidence"]) == ("shadow", "defer", 0.66)
@@ -323,7 +326,7 @@ def test_opted_in_summary_matches_active_visual_and_is_scrubbed_on_policy_change
                 INSERT INTO activities (activity_id,started_at,ended_at,duration_s,app_name,screen_locked,capture_status)
                 VALUES (1,?,?,0,'Editor',0,'captured')
             """, (timestamp(at), timestamp(at)))
-        def publish(capture, scope, revision, *, scene=sentence, kind="work", state="working"):
+        def publish(capture, scope, revision, *, scene=sentence, kind="work", state="using"):
             now, mono = clock.wall_now(), clock.monotonic_now()
             with observation.connection:
                 observation._record_live_sample(now, mono, sample=ActivitySample(now, mono, screen_locked=False),
@@ -332,7 +335,7 @@ def test_opted_in_summary_matches_active_visual_and_is_scrubbed_on_policy_change
                 capture, 1, now, "ready", "vision", "ide", screen_summary=scene,
                 activity_kind=kind, unfiltered_desktop=True,
             ), processed_at=now, vision_scope=scope)
-            reasons = ("sustained_activity", "screen_context") if state == "working" else ("activity_transition",)
+            reasons = ("sustained_activity", "screen_context") if state == "using" else ("activity_transition",)
             observation.save_observation(Observation(kind, state, "Other text", reasons, now, None, revision, capture),
                                          published_at=now, monotonic_s=mono)
 
@@ -345,8 +348,11 @@ def test_opted_in_summary_matches_active_visual_and_is_scrubbed_on_policy_change
         clock.advance(1)
         publish("capture", verified, 2)
         selected = clock.wall_now()
+        with observation.connection:
+            observation.connection.execute("UPDATE effective_observations SET state='working' WHERE context_revision=2")
         active = reader.snapshot()
         assert active["observation"]["status"] == "fresh"
+        assert active["observation"]["state"] == "using"
         assert active["observation"]["summary"] == "Reviewing a workspace configuration. Contact [邮箱]."
         clock.advance(0.5)
         invalidated = clock.wall_now()
@@ -357,7 +363,7 @@ def test_opted_in_summary_matches_active_visual_and_is_scrubbed_on_policy_change
         assert historical["observation"]["summary"] == "Reading a browser page."
         assert historical["review_observation"] == {
             "status": "fresh", "observed_at": timestamp(selected), "activity_kind": "work",
-            "state": "working", "state_reason": "sustained_activity",
+            "state": "using", "state_reason": "sustained_activity",
             "summary": "Reviewing a workspace configuration. Contact [邮箱].",
         }
         assert reader.snapshot(review_at=invalidated)["review_observation"]["status"] == "context_changed"

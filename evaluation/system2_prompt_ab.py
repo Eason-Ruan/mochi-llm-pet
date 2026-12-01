@@ -43,7 +43,7 @@ def window(duration, work, leisure):
 
 
 def fixture(case):
-    current = dict(observed_at=ago(5), state="working", activity_kind="work", context_revision=3)
+    current = dict(observed_at=ago(5), state="using", activity_kind="work", context_revision=3)
     frames = [dict(observed_at=ago(s), activity_kind=kind, summary=text, scene_elements=[], late=False)
               for s, kind, text in [(90, "leisure", "浏览娱乐视频。"), (50, "leisure", "观看娱乐视频。"),
                                     (5, "work", "已回到课程报告编辑器。")]]

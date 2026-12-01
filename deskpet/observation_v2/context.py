@@ -15,6 +15,8 @@ import time
 from typing import Literal
 import unicodedata
 
+from deskpet.observation_states import OBSERVATION_STATES, normalize_observation_state
+
 from .documents import document_source_allowed, is_mochi_app, native_document_source, sanitize_document_name
 from .realtime import CLOCK_TOLERANCE_S, boot_id as system_boot_id, clocks_agree
 from .state import Observation, _KINDS, _REASONS
@@ -30,7 +32,8 @@ _SEGMENT_LIMIT = 8
 _KEEP_LATEST = 4
 VISUAL_OBSERVATION_LIMIT = 4
 CurrentStatus = Literal["fresh", "expired", "context_changed", "no_data"]
-_STATES = ("working", "available", "away", "unknown")
+# Compare historical publications without rewriting the read-only log.
+_SQL_STATE = "(CASE state WHEN 'working' THEN 'using' ELSE state END)"
 CAPTURE_HEALTH_STATUSES = {"ready", "skipped", "source_restricted", "capture_failed", "model_failed", "filtered"}
 CAPTURE_HEALTH_REASONS = {
     "capture_disabled", "privacy_excluded", "screen_locked", "mochi_foreground", "private_window",
@@ -113,11 +116,12 @@ class HistorySegment:
     summary_samples: tuple[SummarySample, ...] = ()
 
     def to_dict(self, *, share_summary: bool = True) -> dict:
+        state = normalize_observation_state(self.state)
         result = {
             "first_observed_at": self.first_observed_at.isoformat(),
             "last_observed_at": self.last_observed_at.isoformat(),
             "activity_kind": self.activity_kind if self.activity_kind in _KINDS else "unknown",
-            "state": self.state if self.state in _STATES else "unknown",
+            "state": state if state in OBSERVATION_STATES else "unknown",
             "sample_count": self.sample_count if type(self.sample_count) is int else 0,
         }
         if share_summary:
@@ -133,7 +137,7 @@ def _observation_projection(obs: Observation, *, current: bool, share_summary: b
     result = {
         "observed_at": obs.observed_at.isoformat(),
         "activity_kind": obs.activity_kind if obs.activity_kind in _KINDS else "unknown",
-        "state": obs.state if obs.state in _STATES else "unknown",
+        "state": obs.state if obs.state in OBSERVATION_STATES else "unknown",
         "reason_codes": [reason for reason in obs.reason_codes if reason in _REASONS],
     }
     if current:
@@ -168,7 +172,7 @@ class ObservationHistory:
             "stats": {
                 "total_samples": self.total_samples if type(self.total_samples) is int else 0,
                 "state_counts": {state: count for state, count in self.state_counts
-                                 if state in _STATES and type(count) is int},
+                                 if state in OBSERVATION_STATES and type(count) is int},
                 "gap_count": self.gap_count if type(self.gap_count) is int else 0,
                 "omitted_segment_count": self.omitted_segment_count if type(self.omitted_segment_count) is int else 0,
             },
@@ -625,7 +629,7 @@ def _history(rows: list[sqlite3.Row], current_id: int | None) -> ObservationHist
     recent = tuple(obs for row, obs in zip(rows, observations) if row["observation_id"] != current_id)
     return ObservationHistory(
         recent[-_RECENT_LIMIT:], tuple(segments), tuple(gaps[-_SEGMENT_LIMIT:]), len(observations),
-        tuple((state, counts[state]) for state in _STATES), len(gaps), omitted,
+        tuple((state, counts[state]) for state in OBSERVATION_STATES), len(gaps), omitted,
     )
 
 
@@ -1184,7 +1188,7 @@ class ObservationContextReader:
                 return None
             locked = _row_value(row, "screen_locked")
             return {
-                "activity_state": row["state"],
+                "activity_state": normalize_observation_state(row["state"]),
                 "activity_context": [row["activity_kind"], _row_value(row, "foreground_key")],
                 "lock_state": bool(locked) if locked in (0, 1) else None,
             }
@@ -1197,10 +1201,10 @@ class ObservationContextReader:
             head = db.execute("SELECT generation, publication_cursor FROM realtime_observation_head").fetchone()
             if not head or tuple(head) != (generation, last):
                 return False
-            count, different, original = db.execute("""
-                SELECT count(*), sum(state != ?), max(CASE WHEN observation_id=? THEN context_revision END)
+            count, different, original = db.execute(f"""
+                SELECT count(*), sum({_SQL_STATE} != ?), max(CASE WHEN observation_id=? THEN context_revision END)
                 FROM effective_observations WHERE observation_id BETWEEN ? AND ?
-                """, (state, first, first, last)).fetchone()
+                """, (normalize_observation_state(state), first, first, last)).fetchone()
             return count == last - first + 1 and not different and original == revision
 
     def presentation_context_changed(self, first, last, *, revision, generation, now,
@@ -1215,14 +1219,14 @@ class ObservationContextReader:
             original = db.execute("SELECT * FROM effective_observations WHERE observation_id=?", (first,)).fetchone()
             if original is None or (revision is not None and revision != original["context_revision"]):
                 return False
-            state = original["state"]
+            state = normalize_observation_state(original["state"])
             activity_id = _row_value(original, "activity_id")
             foreground = _row_value(original, "foreground_key")
             bound_work = (allow_same_work_transition and revision is not None and activity_id is not None
                           and foreground and _row_value(original, "screen_locked") == 0
                           and _row_value(original, "scene_scoped") == 1
                           and _row_value(original, "producer_generation") == generation
-                          and original["activity_kind"] == "work" and state in {"working", "available"})
+                          and original["activity_kind"] == "work" and state in {"using", "available"})
             if bound_work:
                 # Check every publication, including detours between model/GUI reads.
                 # A new publication may have committed since the caller sampled the head.
@@ -1230,10 +1234,10 @@ class ObservationContextReader:
                 if (head["generation"] != generation or latest is None or latest < last
                         or head["activity_id"] != activity_id or _row_value(head, "screen_locked") != 0):
                     return True
-                count = db.execute("""SELECT count(*) FROM effective_observations
+                count = db.execute(f"""SELECT count(*) FROM effective_observations
                     WHERE observation_id BETWEEN ? AND ? AND producer_generation=? AND activity_id=?
                     AND foreground_key=? AND screen_locked=0 AND scene_scoped=1 AND invalidated_at IS NULL
-                    AND activity_kind='work' AND state IN ('working','available','unknown')""",
+                    AND activity_kind='work' AND {_SQL_STATE} IN ('using','available','unknown')""",
                     (first, latest, generation, activity_id, foreground)).fetchone()[0]
                 if count != latest - first + 1:
                     return True
@@ -1245,8 +1249,8 @@ class ObservationContextReader:
                     AND scene_scoped=1 AND producer_generation=? AND invalidated_at IS NOT NULL LIMIT 1
                 """, (first, last, generation)).fetchone() is not None:
                     return True
-                if db.execute("""SELECT 1 FROM effective_observations
-                    WHERE observation_id>? AND observation_id<=? AND state<>?
+                if db.execute(f"""SELECT 1 FROM effective_observations
+                    WHERE observation_id>? AND observation_id<=? AND {_SQL_STATE}<>?
                     AND (state='away' OR (?<>'unknown' AND state<>'unknown')) LIMIT 1""",
                     (first, last, state, state)).fetchone() is not None:
                     return True
@@ -1302,7 +1306,9 @@ class ObservationContextReader:
             if (departure is None or departure["boot_id"] != (self._boot_id or system_boot_id())
                     or departure["policy_generation"] != policy_generation):
                 return RealtimeBridge(head)
-            return RealtimeBridge(head, departure["serial"], departure["through_cursor"], departure["reason"])
+            return RealtimeBridge(
+                head, departure["serial"], departure["through_cursor"], normalize_observation_state(departure["reason"]),
+            )
 
     def read_realtime_current(
         self, as_of: datetime | None = None, *, monotonic_s: float | None = None,

@@ -7,7 +7,7 @@
 | show_reminder | `{}` | TaskService 经 DeliveryPort 投递；GUI 回执前 pending；A 编排/B 校验/C 渲染 |
 | schedule_recheck | `{"run_at":"带时区的ISO时间"}` | 登记任务版本绑定的复查；不能越过用户截止；B 执行 |
 | start_pomodoro | `{"session_id":"s","goal":"目标","duration_s":1500}` | 经 WorkSessionService 同一入口创建；C 实现 |
-| save_important_observation | `{"state":"working/available/away/unknown","evidence":["证据引用"]}` | M0 存在 Runtime 内存样例中，标记 scripted_tool；不是已验证用户事实或长期记忆 |
+| save_important_observation | `{"state":"using/available/away/unknown","evidence":["证据引用"]}` | M0 存在 Runtime 内存样例中，标记 scripted_tool；不是已验证用户事实或长期记忆 |
 | execute_plan | `{"steps":[{"tool_name":"...","args":{}}]}` | 最多4个已注册叶子动作，禁止递归计划，逐步重新校验 |
 
 未知工具和多余参数拒绝。ToolResult 分 succeeded/pending/rejected/failed/timeout/duplicate，包含 error_code、receipt_id、state_version 和 evidence。幂等键重用但参数不同会拒绝；同一 pending 调用可在 GUI 回执后以同一键查询完成，不能无限缓存 pending。

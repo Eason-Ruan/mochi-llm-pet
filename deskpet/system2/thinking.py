@@ -13,6 +13,7 @@ import sqlite3
 from threading import Lock
 
 from deskpet.i18n import tr
+from deskpet.observation_states import OBSERVATION_STATES, normalize_observation_state
 from deskpet.observation_v2.context import ObservationContextReader, _current, _name_key, _without_document_name
 from deskpet.observation_v2.documents import is_mochi_app
 from deskpet.observation_v2.realtime import sample_realtime_clock
@@ -50,7 +51,7 @@ _FAILURES = {"interrupted", "superseded", "model_unavailable", "scope_changed", 
 _DECISIONS = _FAILURES | {value.lower() for value in _ERRORS} | {
     "quiet", "busy", "focus_active", "not_fresh", "no_eligible_items", "no_meaningful_change",
     "awaiting_response", "recent_refusal", "habit_successor_started", "meeting_preparation",
-    "time_sensitive", "available", "working", "accepted", "applied", "pending", "duplicate", "rejected", "timeout",
+    "time_sensitive", "available", "using", "accepted", "applied", "pending", "duplicate", "rejected", "timeout",
     "jev_defer",
 }
 _TOOLS = {definition.canonical_name for definition in tool_definitions}
@@ -59,9 +60,8 @@ _OUTCOMES = THINKING_TOOL_OUTCOMES | {"shown", "interrupted", "answered"}
 _RUN_OUTCOMES = _OUTCOMES | {"jev_deferred"}
 _TOOL_STATUSES = _OUTCOMES | {"applied", "pending", "running", "timeout", "success", "ok"}
 _KINDS = {"work", "study", "leisure", "other", "unknown"}
-_OBSERVATION_STATES = {"working", "available", "away", "unknown"}
 _STATE_REASONS = {
-    "working": {"sustained_activity"}, "available": {"activity_transition", "input_recovered"},
+    "using": {"sustained_activity"}, "available": {"activity_transition", "input_recovered"},
     "away": {"screen_locked"}, "unknown": {"insufficient_signals"},
 }
 _CURRENT_STATUSES = {"fresh", "no_data", "expired", "context_changed"}
@@ -149,7 +149,7 @@ def _observation(value):
     return {
         "observed_at": at,
         "activity_kind": _choice(value.get("activity_kind"), _KINDS) or "unknown",
-        "state": _choice(value.get("state"), _OBSERVATION_STATES) or "unknown",
+        "state": _choice(normalize_observation_state(value.get("state")), OBSERVATION_STATES) or "unknown",
         "producer_generation": _generation(value.get("producer_generation")),
         "cursor": _integer(value.get("cursor")),
         "policy_generation": _integer(value.get("policy_generation")),
@@ -161,7 +161,7 @@ def _observation_view(status, current=None, *, summary=None):
     view = {"status": status, "observed_at": None, "state": None, "activity_kind": None,
             "state_reason": None, "summary": summary}
     if current is not None:
-        state = _choice(current.state, _OBSERVATION_STATES)
+        state = _choice(normalize_observation_state(current.state), OBSERVATION_STATES)
         reason = next((reason for reason in current.reason_codes if _choice(reason, _STATE_REASONS.get(state, ()))), None)
         view.update(observed_at=_iso(current.observed_at), state=state,
                     activity_kind=_choice(current.activity_kind, _KINDS), state_reason=reason)
@@ -305,7 +305,7 @@ class ThinkingTrace:
             elif stage == "finished":
                 run.update(ended_at=at, elapsed_ms=elapsed, action=_choice(fields.get("action"), _ACTIONS),
                            outcome=_choice(fields.get("outcome"), _RUN_OUTCOMES),
-                           reason_code=_choice(fields.get("reason_code"), _DECISIONS))
+                           reason_code=_choice(normalize_observation_state(fields.get("reason_code")), _DECISIONS))
             elif stage == "jev_started":
                 if run["jev"]["status"] != "no_record":
                     return
@@ -842,7 +842,7 @@ def _results(decision):
 def _apply_decision(run, decision, *, reply_outcome=None):
     action = _choice(decision.get("action"), _ACTIONS)
     failure = _choice(decision.get("failure"), _FAILURES)
-    reason = failure or _choice(decision.get("reason_code"), _DECISIONS)
+    reason = failure or _choice(normalize_observation_state(decision.get("reason_code")), _DECISIONS)
     results = _results(decision)
     result = results[-1] if results else {}
     next_check_at = _iso(decision.get("next_check_at"))

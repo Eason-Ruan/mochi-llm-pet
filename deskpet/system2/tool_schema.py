@@ -154,6 +154,7 @@ _CONTEXT_READ_V13 = (
     "Read decision evidence. Optional history_start and history_end select a time range "
     "within the last hour of as_of. Request capture health for observation diagnostics. "
     "Set include_document_source only when the user asks which document was observed. "
+    "State using is active desktop use. Activity kind classifies its purpose, such as work or leisure. "
     "Historical evidence never authorizes an early reminder."
 )
 _CONTEXT_READ_V14 = _CONTEXT_READ_V13 + " Use activity_window for time shares and representative activities."

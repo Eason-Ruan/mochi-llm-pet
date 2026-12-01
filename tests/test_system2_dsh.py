@@ -60,7 +60,7 @@ def snapshot():
     return {
         "as_of": at, "current_status": "fresh",
         "current": {
-            "observed_at": at, "valid_until": at, "state": "working", "context_revision": 3,
+            "observed_at": at, "valid_until": at, "state": "using", "context_revision": 3,
             "summary": SUMMARY, "screen_summary": FRAME, "window_title": FRAME,
         },
         "history": {
@@ -71,6 +71,29 @@ def snapshot():
         "eligible_items": [{"id": "test-item", "title": TITLE}],
         "screen_text": FRAME,
     }
+
+
+def test_legacy_observation_states_and_decision_reasons_are_canonical_on_the_model_wire():
+    view = snapshot()
+    sample = {**view["current"], "activity_kind": "leisure", "state": "working"}
+    view.update(current=sample, interruptibility={"status": "fresh", "current": sample},
+                history_1h={"segments": [sample]})
+    view["history"].update(recent=[sample], segments=[sample],
+                           stats={"state_counts": {"working": 3, "using": 2, "available": 1}})
+    view["recent_decisions"] = [
+        {"reason_code": "working", "explanation": "You were working at the time."},
+    ]
+    _, initial = project_input({"context": view}, share=False, origin="background")
+    result = project_tool_result("context.read", {"status": "applied", "view": view}, share=False)
+    for projected in (initial["context"], result["view"]):
+        for item in (projected["current"], projected["interruptibility"]["current"],
+                     projected["history"]["recent"][0], projected["history"]["segments"][0],
+                     projected["history_1h"]["segments"][0]):
+            assert item["state"] == "using" and item["activity_kind"] == "leisure"
+        assert projected["history"]["stats"]["state_counts"] == {"using": 5, "available": 1}
+        decision, = projected["recent_decisions"]
+        assert decision["reason_code"] == "using"
+        assert "working" not in json.dumps(projected)
 
 
 def turn(text="Read item-7, then repeat the receipt", *, tools=("context.read",)):
@@ -522,7 +545,7 @@ def test_native_thinking_tracks_projected_launch_and_authorized_tool_receipts(tm
         "tool_started", "tool_finished", "model_requested", "model_reviewed",
     ]
     assert events[0][1]["initial_observation"] == {
-        "observed_at": snapshot()["current"]["observed_at"], "activity_kind": "unknown", "state": "working",
+        "observed_at": snapshot()["current"]["observed_at"], "activity_kind": "unknown", "state": "using",
         "producer_generation": marker[0], "cursor": 17, "policy_generation": request.observation_generation,
         "lock_epoch": 4,
     }

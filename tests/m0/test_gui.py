@@ -284,20 +284,20 @@ def step():
     elif n == 2 and f.get('estimated', {}).get('state') == 'available':
         assert f['raw']['sample_id'] == progress['first_sample'], 'estimator edit changed raw facts'
         progress['estimated_same_sample'] = True
-        w.state.setCurrentText('working')
+        w.state.setCurrentText('using')
         w.correction_reason.setText('manual correction reason')
         w.correction_ttl.setValue(3)
         w.correction_apply.click()
         progress['step'] = 3
     elif n == 3 and f.get('correction_status') == 'active':
         assert f['estimated']['state'] == 'available'
-        assert f['observation']['estimate']['state'] == 'working'
+        assert f['observation']['estimate']['state'] == 'using'
         assert f['correction']['reason'] == 'manual correction reason'
         w.raw_idle.setValue(20)
         w.raw_submit.click()
         progress['step'] = 4
     elif n == 4 and f.get('raw', {}).get('sample_id') != progress['first_sample']:
-        assert f['observation']['estimate']['state'] == 'working'
+        assert f['observation']['estimate']['state'] == 'using'
         w.correction_clear.click()
         progress['step'] = 5
     elif n == 5 and f.get('correction_status') == 'cleared':

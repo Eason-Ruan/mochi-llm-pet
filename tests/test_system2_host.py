@@ -217,7 +217,7 @@ def test_sustained_work_recheck_after_an_expired_break_can_offer_a_new_focus(run
                                 store._record_live_sample(sample.observed_at, sample.monotonic_s,
                                                           sample=sample, activity=activity))
 
-    def observe_work(seconds, state="working"):
+    def observe_work(seconds, state="using"):
         business.clock.advance(seconds)
         at, monotonic = business.clock.wall_now(), business.clock.monotonic_now()
         recorder.observe(ActivitySample(at, monotonic, app_name="Visual Studio Code", window_id=1,
@@ -552,6 +552,23 @@ def test_default_settings_update_fences_older_chat_after_context_refresh(runtime
         assert host.pump()
         assert results["newer-chat"]["status"] == "applied"
         assert business.settings.read().default_focus_s == 2400
+    finally:
+        host.close()
+
+
+@pytest.mark.parametrize("reason", ["using", "working"])
+def test_background_usage_reason_describes_desktop_use(runtime, monkeypatch, reason):
+    monkeypatch.setattr(i18n, "_language", "en")
+    business, create = runtime
+    business.publish(71, "using")
+    business.clock.advance(30)
+    business.scheduler.poll()
+    host = create(lambda *_: json.dumps({"action": "quiet", "reason_code": reason}))
+    try:
+        assert host.pump()
+        record, = host.decision_records()
+        assert record["reason_code"] == "using"
+        assert record["explanation"] == "You were using the computer at the time."
     finally:
         host.close()
 

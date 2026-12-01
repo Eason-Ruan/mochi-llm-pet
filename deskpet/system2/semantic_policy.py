@@ -2,6 +2,20 @@
 
 import os
 
+from deskpet.i18n import tr
+from deskpet.observation_states import normalize_observation_state
+
+
+USING_DECISION_EXPLANATION = ("当时正在使用电脑。", "You were using the computer at the time.")
+
+
+def normalize_recent_decision(decision: dict) -> dict:
+    reason = decision.get("reason_code")
+    canonical = normalize_observation_state(reason)
+    if canonical == reason:
+        return decision
+    return {**decision, "reason_code": canonical, "explanation": tr(*USING_DECISION_EXPLANATION)}
+
 
 def semantic_background_enabled() -> bool:
     return os.environ.get("MOCHI_SYSTEM2_SEMANTIC_BACKGROUND", "1").strip().lower() in {"1", "true", "on", "yes"}
@@ -71,7 +85,8 @@ def background_grants(context: dict) -> dict[str, dict]:
     reviewable = _occurrences((*candidates, *rechecks))
     withheld = _occurrences(item for item in (*candidates, *rechecks) if timing_context_unavailable(item))
     focus = context["enabled_settings"].get("auto_adjust", False)
-    state = (context.get("current") or {}).get("state") if context["current_status"] == "fresh" else None
+    state = (normalize_observation_state((context.get("current") or {}).get("state"))
+             if context["current_status"] == "fresh" else None)
     grants = {}
     if state == "available" and context.get("opportunity_id"):
         grants["pet.present"] = {}
@@ -83,7 +98,7 @@ def background_grants(context: dict) -> dict[str, dict]:
         grants["reminder.recheck"] = {"occurrences": reviewable}
         if withheld:
             grants["reminder.recheck"]["timing_context_unavailable"] = withheld
-    if focus and state in {"working", "available"}:
+    if focus and state in {"using", "available"}:
         phase = ref_id((context.get("current_phase") or {}).get("id"))
         grants["proposal.offer"] = {"target": phase, "background": True,
                                     "functions": ["phase.start", "phase.pause", "phase.resume", "phase.adjust"]}

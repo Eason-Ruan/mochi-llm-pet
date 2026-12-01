@@ -205,7 +205,7 @@ def test_working_urgency_and_focus_override_are_rechecked_at_qt_permit(desktop, 
         desktop.publish('available')
         desktop.scheduler.poll()
         assert desktop.present(ordinary.occurrence_id)['error_code'] == 'STALE_CONTEXT'
-        desktop.publish('working', revision=72, seconds=1)
+        desktop.publish('using', revision=72, seconds=1)
         assert desktop.present(ordinary.occurrence_id, reason='meeting_preparation')['error_code'] == 'STALE_CONTEXT'
         result = desktop.present(urgent.occurrence_id, reason='meeting_preparation')
         assert result['status'] == 'pending'
@@ -245,7 +245,7 @@ def test_concurrent_opportunity_claim_and_replay_of_intervening_departure(deskto
     desktop.publish(revision=72)
     assert restarted.snapshot(desktop.now)['opportunity_id'] == authority.opportunity_id
     assert desktop.present(loser.occurrence_id, scheduler=restarted)['status'] == 'rejected'
-    desktop.publish('working', revision=73)
+    desktop.publish('using', revision=73)
     desktop.publish('available', revision=74, seconds=1)
     assert restarted.snapshot(desktop.now)['opportunity_id'] != authority.opportunity_id
     assert desktop.present(loser.occurrence_id, scheduler=restarted)['status'] == 'pending'
@@ -334,7 +334,7 @@ def test_rollback_never_allows_previous_observation_or_queued_effect(desktop, le
     assert desktop.present(task.occurrence_id, authority=admitted)['status'] == 'pending'
     desktop.tasks.pump()
     queued, = desktop.delivery.commands
-    desktop.publish('working', revision=72, seconds=8)
+    desktop.publish('using', revision=72, seconds=8)
     desktop.clock._wall -= timedelta(seconds=6)
     assert desktop.reader.read_observation_context(desktop.now).current.context_revision == 71
     restarted = desktop.reopen_scheduler()
@@ -406,7 +406,7 @@ def test_semantic_reminders_use_explicit_bounds_and_model_selected_style(desktop
     phases = PersistentWorkSessionService(path=desktop.path, clock=desktop.clock)
     try:
         phases.apply_phase(PhaseCommand(command_id="start", kind="start", phase_id="focus"))
-        desktop.publish("working")
+        desktop.publish("using")
         assert desktop.present(ordinary.occurrence_id)["error_code"] == "OUTSIDE_WINDOW"
         desktop.clock.advance(2)
         snapshot = desktop.scheduler.snapshot(desktop.now)
@@ -433,13 +433,13 @@ def test_semantic_reminders_use_explicit_bounds_and_model_selected_style(desktop
 def test_presentation_survives_new_sampling_and_expired_estimates(desktop):
     start = desktop.now
     task = desktop.reminder("review", window_open_at=start, window_close_at=start + timedelta(seconds=4))
-    desktop.publish("working", ttl=3)
+    desktop.publish("using", ttl=3)
     authority = desktop.authority()
-    desktop.publish("working", revision=72, seconds=1, ttl=3)
+    desktop.publish("using", revision=72, seconds=1, ttl=3)
     assert desktop.present(task.occurrence_id, authority=authority)["status"] == "pending"
     desktop.tasks.pump()
     command, = desktop.delivery.commands
-    desktop.publish("working", revision=73, seconds=5, ttl=3)
+    desktop.publish("using", revision=73, seconds=5, ttl=3)
     desktop.clock.advance(4)
     restarted = desktop.reopen_scheduler()
     restarted.poll()
@@ -636,7 +636,7 @@ def test_unscoped_task_response_does_not_cross_conflicting_reminder_owners(deskt
 
 def test_material_change_rechecks_once_and_lock_unknown_blocks_detail(desktop):
     task = desktop.reminder("handoff")
-    desktop.publish("working", ttl=None)
+    desktop.publish("using", ttl=None)
     original = desktop.scheduler.snapshot(desktop.now)
     assert desktop.present(task.occurrence_id)["status"] == "pending"
     desktop.tasks.pump()
@@ -652,7 +652,7 @@ def test_material_change_rechecks_once_and_lock_unknown_blocks_detail(desktop):
             now=desktop.now, presentation_kind="reminder", channel="pet_card",
             context_valid_until=command.expires_at, recheck_key=command.delivery_id,
         )
-    desktop.publish("working", revision=72, ttl=None, seconds=1)
+    desktop.publish("using", revision=72, ttl=None, seconds=1)
     assert desktop.scheduler.presentation_permit(
         now=desktop.now, presentation_kind="reminder", channel="pet_card",
         context_valid_until=command.expires_at, recheck_key=command.delivery_id,
@@ -740,11 +740,11 @@ def test_no_evidence_can_authorize_and_expired_soft_reminder_does_not_display(de
 
 def test_starting_a_meeting_rechecks_a_reminder_without_a_state_change(desktop):
     task = desktop.reminder("handoff")
-    desktop.publish("working")
+    desktop.publish("using")
     assert desktop.present(task.occurrence_id)["status"] == "pending"
     desktop.tasks.pump()
     command, = desktop.delivery.commands
-    desktop.publish("working", revision=72, seconds=1)
+    desktop.publish("using", revision=72, seconds=1)
 
     recorder = ActivityRecorder(desktop.observation)
     sample = ActivitySample(desktop.now, desktop.clock.monotonic_now(), app_name="Meeting",

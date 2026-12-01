@@ -149,10 +149,33 @@ def test_production_cli_uses_local_state_without_a_text_transport(tmp_path, monk
     assert constructed == ["qwen3-vl:2b-instruct"]
     with sqlite3.connect(database) as conn:
         assert conn.execute("SELECT observed_at, state FROM effective_observations ORDER BY observation_id").fetchall() == [
-            (_time(0), "unknown"), (_time(6), "available"), (_time(21), "working"),
+            (_time(0), "unknown"), (_time(6), "available"), (_time(21), "using"),
         ]
         assert conn.execute("SELECT app_name, screen_locked FROM realtime_observation_head").fetchone() == ("Browser", 0)
         assert conn.execute("SELECT count(*) FROM screen_observations").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("idle_s,state", [(0, "using"), (30, "unknown")])
+def test_browser_entertainment_is_leisure_with_or_without_recent_input(tmp_path, monkeypatch, idle_s, state):
+    class EntertainmentVision(Vision):
+        def complete(self, *, system, schema, **kwargs):
+            assert "an entertainment page in a browser can be leisure while the user is actively typing" in system
+            assert "state" not in schema["properties"]
+            result = super().complete(system=system, schema=schema, **kwargs)
+            return result | {"screen_kind": "video", "activity_kind": "leisure", "scene_elements": ["video player"]}
+
+    FakeRuntime(monkeypatch, metadata=lambda _: {
+        "app_name": "Google Chrome", "url": "https://www.youtube.com/watch?v=synthetic", "idle_s": idle_s,
+    })
+    database = tmp_path / "desktop.sqlite"
+    report = pipeline.run_live_multimodal(database, EntertainmentVision(), duration_s=24, capture_screen=True)
+
+    assert report["last_observation"]["activity_kind"] == "leisure"
+    assert report["last_observation"]["state"] == state
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("""
+            SELECT activity_kind, state FROM effective_observations ORDER BY observation_id DESC LIMIT 1
+        """).fetchone() == ("leisure", state)
 
 
 def test_live_vision_runtime_failure_keeps_native_observation_and_never_calls_ollama_directly(tmp_path, monkeypatch):
@@ -247,7 +270,7 @@ def test_stable_live_scene_survives_a_minute_until_scope_changes(tmp_path, monke
     )
 
     stable, stable_detail = observed[12]
-    assert stable.current.state == "working"
+    assert stable.current.state == "using"
     assert stable.current.valid_until is None
     assert stable.current.observed_at == EPOCH + timedelta(seconds=10.5)
     assert stable_detail["last_observed_activity"]["relation"] == "current"
@@ -321,7 +344,7 @@ def test_pending_visual_refresh_keeps_scene_until_substantive_change(tmp_path, m
             assert db.execute(
                 "SELECT document_name FROM screen_observations ORDER BY captured_at"
             ).fetchall() == [("Quarterly Outlook",), ("Weekly Plan",)]
-    assert prior.current.state == later.current.state == "working"
+    assert prior.current.state == later.current.state == "using"
     assert later.current.context_revision > prior.current.context_revision
     assert observed["revoked"] is True
 

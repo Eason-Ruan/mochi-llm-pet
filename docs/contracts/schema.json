@@ -190,7 +190,7 @@
         },
         "state": {
           "enum": [
-            "working",
+            "using",
             "available",
             "away",
             "unknown"
@@ -256,7 +256,7 @@
         "state": {
           "default": "unknown",
           "enum": [
-            "working",
+            "using",
             "available",
             "away",
             "unknown"

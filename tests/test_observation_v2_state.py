@@ -27,7 +27,7 @@ def screen(seconds, summary="Source code is visible.", *, kind="ide", status="re
 class TextModel:
     model = "text-model"
 
-    def __init__(self, state="working", **overrides):
+    def __init__(self, state="using", **overrides):
         self.output = {
             "activity_kind": "work", "state": state, "summary": None,
             "reason_codes": ["sustained_activity"], **overrides,
@@ -39,6 +39,7 @@ class TextModel:
         assert image is None
         assert "untrusted data" in system
         assert set(schema["required"]) == {"activity_kind", "state", "summary", "reason_codes"}
+        assert schema["properties"]["state"]["enum"] == ["using", "available", "away", "unknown"]
         self.calls.append(json.loads(prompt))
         self.on_complete()
         return self.output
@@ -127,7 +128,7 @@ def test_current_lock_determines_away_and_expires_instead_of_inventing_presence(
     assert expired.context_revision == first.context_revision + 1
 
 
-def test_redacts_model_summary_and_excludes_future_and_unavailable_input():
+def test_accepts_legacy_model_state_and_redacts_summary_without_future_or_unavailable_input():
     model = TextModel("working", summary="Contact jane@example.org about editing.")
     observer = StateObserver(model)
     finished = activity(0, 20, idle=1, sampled=19)
@@ -136,9 +137,10 @@ def test_redacts_model_summary_and_excludes_future_and_unavailable_input():
     pending_screen = {"captured_at": at(20), "processed_at": at(22), "status": "ready", "screen_kind": "game"}
 
     first = observer.observe([finished], [pending_screen], as_of=at(20), now=lambda: at(20))
-    assert first.state == "working"
+    assert first.state == "using"
     assert first.summary == "Contact [邮箱] about editing."
     assert first.valid_until == at(33)
+    assert first.to_dict()["state"] == "using"
     assert model.calls[0]["recent_screen_results"] == []
     second = observer.observe([finished, unavailable, future], [], as_of=at(22), now=lambda: at(22))
     assert second.state == "unknown"
@@ -186,11 +188,11 @@ def test_output_semantics_change_revision_and_unknown_empty_window_is_nullable()
     assert (first.activity_kind, first.state, first.summary) == ("unknown", "unknown", None)
 
     signals = [activity(0, 20, idle=0, sampled=20)]
-    working = observer.observe(signals, [], as_of=at(20), now=lambda: at(20))
+    using = observer.observe(signals, [], as_of=at(20), now=lambda: at(20))
     model.output["state"] = "unknown"
     unknown = observer.observe(signals, [], as_of=at(20), now=lambda: at(20))
     assert unknown.state == "unknown"
-    assert unknown.context_revision == working.context_revision + 1
+    assert unknown.context_revision == using.context_revision + 1
 
 
 def test_screen_scene_changes_stay_separate_from_os_activity_and_text_is_redacted():

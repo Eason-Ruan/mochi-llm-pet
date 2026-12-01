@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 
+from deskpet.observation_states import OBSERVATION_STATES, normalize_observation_state
+
 from .vision import ScreenModel, redact_text, validated_screen_summary
 
 WINDOW_SECONDS = 60.0
@@ -21,7 +23,6 @@ _SUSTAINED_ACTIVITY_S = 10.0
 _RECOVERY_IDLE_S = 5.0
 _SUMMARY_LENGTH = 240
 _KINDS = ("work", "study", "leisure", "other", "unknown")
-_STATES = ("working", "available", "away", "unknown")
 _REASONS = (
     "sustained_activity", "activity_transition", "input_recovered", "screen_locked",
     "screen_context", "insufficient_signals",
@@ -32,7 +33,7 @@ _STATE_SCHEMA = {
     "type": "object",
     "properties": {
         "activity_kind": {"type": "string", "enum": list(_KINDS)},
-        "state": {"type": "string", "enum": list(_STATES)},
+        "state": {"type": "string", "enum": list(OBSERVATION_STATES)},
         "summary": {"type": ["string", "null"], "maxLength": _SUMMARY_LENGTH},
         "reason_codes": {
             "type": "array", "items": {"type": "string", "enum": list(_REASONS)},
@@ -49,9 +50,9 @@ _SYSTEM = (
     "explicit learning indicates study; a recreational clip, game or entertainment stream "
     "indicates leisure. A generic browser page without a clear purpose is unknown. Visible "
     "content can establish activity_kind even when the OS fields are null and state is unknown. "
-    "For state, current lock means away; sustained work with recent input supports working; "
-    "recent input at a clear activity break supports available. A screenshot alone leaves "
-    "state unknown. Summarize the current scene in one short factual sentence. Return null "
+    "For state, current lock means away. Sustained computer use with recent input supports using "
+    "during work, study, or leisure. Recent input at a clear activity break supports available. "
+    "A screenshot alone leaves state unknown. Summarize the current scene in one short factual sentence. Return null "
     "if no scene is available. Omit names, quotes, URLs, paths, and claims about absent signals. "
     "Choose zero or one reason code."
 )
@@ -75,6 +76,9 @@ class Observation:
     valid_until: datetime | None
     context_revision: int
     visual_capture_id: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "state", normalize_observation_state(self.state))
 
     def to_dict(self) -> dict:
         return {
@@ -351,7 +355,7 @@ def local_outcome(data: dict, activity_kind: str) -> tuple[str, str, str | None,
     elif data["screen_locked"] is False and data["recent_os_input"] and data["input_recovered"]:
         state, reason = "available", "input_recovered"
     elif data["screen_locked"] is False and data["sustained_activity"]:
-        state, reason = "working", "sustained_activity"
+        state, reason = "using", "sustained_activity"
     else:
         state, reason = "unknown", "insufficient_signals"
     screen = data["current_screen"]
@@ -503,7 +507,8 @@ def _validated_output(value: object, window: _Window):
     if not isinstance(value, dict) or value.keys() != _STATE_SCHEMA["properties"].keys():
         return None
     kind, state, summary, reasons = (value[key] for key in _STATE_SCHEMA["required"])
-    if kind not in _KINDS or state not in _STATES:
+    state = normalize_observation_state(state)
+    if kind not in _KINDS or state not in OBSERVATION_STATES:
         return None
     if summary is not None and (not isinstance(summary, str) or len(summary) > _SUMMARY_LENGTH):
         return None
@@ -515,13 +520,13 @@ def _validated_output(value: object, window: _Window):
     if data["screen_locked"] is True:
         state = "away"
     elif not (
-        state == "working" and data["sustained_activity"]
+        state == "using" and data["sustained_activity"]
         or state == "available" and data["recent_os_input"] and (data["recently_switched"] or data["input_recovered"])
     ):
         state = "unknown"
 
     supported = {
-        "sustained_activity": state == "working",
+        "sustained_activity": state == "using",
         "activity_transition": data["recently_switched"],
         "input_recovered": data["input_recovered"],
         "screen_locked": state == "away",
@@ -529,7 +534,7 @@ def _validated_output(value: object, window: _Window):
         "insufficient_signals": state == "unknown" or kind == "unknown",
     }
     reasons = [reason for reason in dict.fromkeys(reasons) if supported[reason]]
-    state_reason = {"working": "sustained_activity", "away": "screen_locked", "unknown": "insufficient_signals"}.get(state)
+    state_reason = {"using": "sustained_activity", "away": "screen_locked", "unknown": "insufficient_signals"}.get(state)
     if state == "available":
         state_reason = "activity_transition" if data["recently_switched"] else "input_recovered"
     if state_reason not in reasons:

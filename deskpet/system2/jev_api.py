@@ -30,9 +30,13 @@ JEV_KEYCHAIN_SERVICE = "Mochi Jev"
 JEV_KEYCHAIN_ACCOUNT = "default"
 
 _QUESTION = "background_action"
+OBSERVATION_STATE_INSTRUCTIONS = (
+    "The activity.state value using means the local desktop is in use, which can include work, study, or leisure. "
+    "Use activity.kind and any available visual evidence to identify the activity and assess its relation to a focus goal."
+)
 _INSTRUCTIONS = (
     "Based only on the supplied facts and the criteria, choose the single action "
-    "that is most appropriate for this background wake."
+    f"that is most appropriate for this background wake. {OBSERVATION_STATE_INSTRUCTIONS}"
 )
 _MAX_STATE_BYTES = 8_192
 _MAX_REQUEST_BYTES = 16_384

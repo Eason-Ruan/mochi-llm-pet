@@ -38,7 +38,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/smoke_windows.ps1 -I
 uv run --offline python -m deskpet.m0 gui --profile scenario --output output/m0/windows/manual
 ```
 
-按窗口实际按钮录入事项、确认并快进到期。分别验证完成、延后、编辑和取消，选择 working/available/unknown 观察差异；操作工作段开始、暂停、继续和结束。确认文字与卡片可读、点击可用、普通状态刷新不主动抢焦点，取消后旧结果不重开卡。
+按窗口实际按钮录入事项、确认并快进到期。分别验证完成、延后、编辑和取消，选择 using/available/unknown 观察差异；操作工作段开始、暂停、继续和结束。确认文字与卡片可读、点击可用、普通状态刷新不主动抢焦点，取消后旧结果不重开卡。
 
 切换到 Observation 页，核对原始样本、证据、有效期与用户纠正四部分。提交模拟原始信号，应用有原因/TTL 的纠正后再次改变原始信号，检查基础估计更新但最终状态仍服从有效纠正；清除或到期后恢复估计。原生 live 模式应显示真实采样来源，原始信号控件禁用。
 

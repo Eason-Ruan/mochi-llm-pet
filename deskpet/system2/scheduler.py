@@ -11,6 +11,7 @@ import sqlite3
 from uuid import uuid4
 
 from deskpet.contracts import DisplayCommand, TaskView
+from deskpet.observation_states import normalize_observation_state
 from deskpet.observation_v2.context import RealtimeBridge, RealtimeHead
 from deskpet.observation_v2.realtime import sample_realtime_clock
 from deskpet.observation_v2.routes import SYSTEM2
@@ -332,7 +333,7 @@ class Scheduler:
                       WHERE user_scope=?""", (through_cursor, self.user_scope))
 
     def close_opportunity(self, *, reason: str, now: datetime | None = None, db=None) -> None:
-        if reason not in {"locked", "sleep", "away", "working"}:
+        if normalize_observation_state(reason) not in {"locked", "sleep", "away", "using"}:
             raise ValueError("An observed departure is required")
         at = now if now is not None else self.clock.wall_now()
         with self._transaction(db) as tx:
@@ -376,7 +377,7 @@ class Scheduler:
         cursor = head.publication_cursor or 0
         if bridge.departure_serial is not None and bridge.departure_serial > schedule["departure_serial"]:
             through = bridge.departure_through_cursor or 0
-            if bridge.departure_reason in {"working", "away"}:
+            if normalize_observation_state(bridge.departure_reason) in {"using", "away"}:
                 through = max(0, through - 1)
             self._close(db, now, through)
             db.execute("UPDATE system2_schedule SET departure_serial=? WHERE user_scope=?",
@@ -398,8 +399,8 @@ class Scheduler:
             return head
         if cursor <= schedule["closed_through_cursor"]:
             return replace(head, current=None, current_status="context_changed", scene_invalidated=True)
-        if head.current.state in {"working", "away"}:
-            # A valid working observation remains usable for the silent, urgent exception.
+        if head.current.state in {"using", "away"}:
+            # An active desktop-use observation remains valid for the silent, urgent exception.
             self._close(db, now, max(0, cursor - 1))
         elif head.current.state == "available" and self._current_opportunity(db) is None:
             db.execute("INSERT INTO system2_opportunities VALUES (?,?,?,NULL,NULL)",
@@ -421,6 +422,8 @@ class Scheduler:
             actual = current[key]
             if actual is None:
                 continue
+            if key == "activity_state":
+                previous_value = normalize_observation_state(previous_value)
             if key == "activity_context" and previous_value is not None:
                 if actual[0] != previous_value[0] or (actual[1] and previous_value[1] and actual[1] != previous_value[1]):
                     changes.append(key)
@@ -584,6 +587,7 @@ class Scheduler:
                     evidence = self._wait_evidence(head)
                     if known_evidence is not None:
                         evidence.update({key: value for key, value in known_evidence.items() if value is not None})
+                        evidence["activity_state"] = normalize_observation_state(evidence["activity_state"])
                     tx.execute("INSERT INTO system2_defer_context VALUES (?, ?)",
                                (waiter_id, json.dumps({key: evidence[key] for key in sorted(changes or _OBSERVATION_CHANGES)})))
                     self._cancel_deferred_timers(tx, purpose, occurrence_id)
@@ -1266,7 +1270,7 @@ class Scheduler:
                     allow_same_work_transition=allow_same_work_transition,
                 )
             head = self._sync(tx, now)
-            if (head.current_status != "fresh" or not head.current or head.current.state not in {"working", "available"}
+            if (head.current_status != "fresh" or not head.current or head.current.state not in {"using", "available"}
                     or (context_valid_until is not None and now >= context_valid_until)
                     or not self._settings(tx).auto_adjust or self.has_time_sensitive_candidate(now=now, db=tx)):
                 return False
@@ -1332,13 +1336,13 @@ class Scheduler:
         if not _early(task, now):
             raise SchedulerError("STALE_TASK", "This occurrence is outside the active reminder window")
         current = head.current
-        if not self._matches_context(head, now, context_revision) or current.state not in {"working", "available"}:
+        if not self._matches_context(head, now, context_revision) or current.state not in {"using", "available"}:
             raise SchedulerError("STALE_CONTEXT", "A matching, fresh observation is required")
-        low = current.state == "working" or _running_focus(_phase(db))
+        low = current.state == "using" or _running_focus(_phase(db))
         urgency = self._urgency(task, now)
         semantic_reason = reason_code in _URGENCY_CODES or reason_code == urgency
         if low and not (urgency and semantic_reason):
-            raise SchedulerError("STALE_CONTEXT", "A time-sensitive reason is required to interrupt work or focus")
+            raise SchedulerError("STALE_CONTEXT", "A time-sensitive reason is required to interrupt active use or a focus session")
         opportunity = self.get_opportunity(db=db) if current.state == "available" else None
         if current.state == "available" and not opportunity:
             raise SchedulerError("STALE_CONTEXT", "The interruption opportunity has closed")
@@ -1375,6 +1379,7 @@ class Scheduler:
     def present(self, *, occurrence_ids, presentation, reason_code, authority, now: datetime, db=None) -> dict:
         if len(occurrence_ids) != 1 or not isinstance(reason_code, str) or not reason_code.strip():
             return self._deny("INVALID_ARGUMENT")
+        reason_code = normalize_observation_state(reason_code)
         options = presentation if isinstance(presentation, Mapping) else {}
         semantic = semantic_background_enabled()
         level = options.get("level")

@@ -36,6 +36,8 @@ def test_replay_preserves_times_and_measures_commits_and_display():
     assert {"model_unavailable", "parse_failed", "expired_request", "display_layer_blocked", "user_rejected"} <= set(
         semantic["denial_causes"])
     observed = {case["id"]: case["steps"] for case in current["scenarios"]}
+    legacy_usage, = observed["working-revision-then-accept"][0]["turns"]
+    assert legacy_usage["context_state"] == "using"
     colloquial, = observed["colloquial-original-timestamp"]
     colloquial_turn, = colloquial["turns"]
     assert colloquial["effects"][0]["deadline"] == "2026-11-22T08:46:16+00:00"

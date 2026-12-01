@@ -57,7 +57,7 @@ def main():
     def applied(value):
         return effective()==value and frame().get('correction_status')=='active' and renderer.pending is None
     def raw_changed():
-        if not (applied('working') and frame()['estimated']['state']=='away'):
+        if not (applied('using') and frame()['estimated']['state']=='away'):
             return False
         assert frame()['correction']['origin']=='automation'
         assert renderer.widgets['reason'].text()=='我正在阅读材料'
@@ -69,7 +69,7 @@ def main():
     def clear(): renderer.widgets['clear'].click()
     def invalid():
         p.context.submit_action(UiAction(event_id='c-state-invalid',action_id='state.override',surface_revision=1,
-            payload=dict(state='working',reason='非法有效期',ttl_s=0)))
+            payload=dict(state='using',reason='非法有效期',ttl_s=0)))
     def rejected():
         return any(r.get('event_id')=='c-state-invalid' and r.get('error_code')=='INVALID_ARGUMENT' for r in w.results)
     def start_session():
@@ -84,9 +84,9 @@ def main():
         (lambda:None,ready,'ready'),
         (lambda:sample(15),lambda:frame().get('estimated',{}).get('state')=='available','raw_to_estimate'),
         (expand,lambda:renderer.isVisible(),'six_components_and_required_reason'),
-        (lambda:apply('正在专注','5 秒'),lambda:applied('working'),'c_override_with_receipt_id'),
+        (lambda:apply('使用中','5 秒'),lambda:applied('using'),'c_override_with_receipt_id'),
         (lambda:sample(130),raw_changed,'raw_updates_without_overwriting_correction'),
-        (lambda:advance(4),lambda:frame().get('raw',{}).get('idle_s')==130 and effective()=='working' and w.latest['now'].endswith('04+00:00'),'correction_before_expiry'),
+        (lambda:advance(4),lambda:frame().get('raw',{}).get('idle_s')==130 and effective()=='using' and w.latest['now'].endswith('04+00:00'),'correction_before_expiry'),
         (lambda:advance(1),lambda:effective()=='away' and frame()['correction_status']=='expired','correction_expiry_restores_base'),
         (lambda:apply('可以打扰','30 秒'),lambda:applied('available'),'second_correction'),
         (clear,lambda:effective()=='away' and frame()['correction_status']=='cleared' and not renderer.pending,'c_clear_and_sync'),

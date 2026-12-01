@@ -45,7 +45,7 @@ old_callback()
 assert not calls, 'old surface callback submitted a new action'
 r.widgets['apply'].click()
 assert len(calls)==1 and calls[0].surface_revision==2
-assert calls[0].payload=={'ttl_s':30,'state':'working','reason':'保留输入'}
+assert calls[0].payload=={'ttl_s':30,'state':'using','reason':'保留输入'}
 assert r.pending and not r.widgets['apply'].isEnabled()
 r.receive_result({'event_id':'unrelated','status':'correction_applied'})
 assert r.pending

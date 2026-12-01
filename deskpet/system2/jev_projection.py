@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 
+from deskpet.observation_states import OBSERVATION_STATES, normalize_observation_state
 from deskpet.observation_v2.vision import cloud_screen_text, multimodal_summary, validated_scene_elements
 
 
@@ -17,7 +18,6 @@ _MAX_GAPS = 8
 _FOCUS_WINDOW = timedelta(minutes=2)
 _KINDS = ("work", "study", "leisure", "other", "unknown")
 _DURATIONS = (*_KINDS, "unobserved")
-_STATES = ("working", "available", "away", "unknown")
 _FRESHNESS = ("fresh", "expired", "context_changed", "no_data")
 _PHASE_KINDS = ("focus", "short_break", "long_break")
 _PHASE_STATES = ("ready", "running", "paused", "elapsed", "ended")
@@ -153,7 +153,7 @@ def _activity(context, as_of, *, share_text):
     scene_at = _at(last.get("scene_observed_at"))
     return {
         "kind": _choice(last.get("activity_kind"), _KINDS) or _choice(current.get("activity_kind"), _KINDS),
-        "state": _choice(current.get("state"), _STATES),
+        "state": _choice(normalize_observation_state(current.get("state")), OBSERVATION_STATES),
         "summary": _scene_summary(last) if share_text else None,
         "scene_observed_at": _iso(scene_at) if as_of is not None and scene_at is not None and scene_at <= as_of else None,
         "relation": _choice(last.get("relation"), ("current", "previous")),
@@ -411,7 +411,9 @@ def project_jev_snapshot(context: dict, *, next_tick_in_s: float | None, share_t
               "state": _choice(raw_phase.get("state"), _PHASE_STATES), "begin_at": _iso(began),
               "goal_summary": _goal_summary(raw_phase) if unlocked else None} if raw_phase else None)
     activity = _activity(context if unlocked else {}, as_of, share_text=unlocked)
-    activity_key = _digest((tuple((key, value) for key, value in activity.items() if key != "scene_observed_at"),
+    # Keep the original hash input for persisted reviews, offer origins and defer records.
+    digest_activity = {**activity, "state": "working"} if activity["state"] == "using" else activity
+    activity_key = _digest((tuple((key, value) for key, value in digest_activity.items() if key != "scene_observed_at"),
                             _local_value(context.get("jev_activity_scope")) if _live_scene(activity) else None))
     trend = _trend(context, as_of) if unlocked else None
     kind = _phase_candidate(phase) if auto_adjust and pet_card else None

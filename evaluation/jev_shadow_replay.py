@@ -35,6 +35,8 @@ SCENE_ELEMENTS = {
     BILI_LATER: ("video player", "playback timeline"),
     BILI_COURSE: ("lecture video", "playback timeline", "subtitles"),
 }
+# Keep the original state label in the frozen inputs. The wire projection normalizes it.
+_FIXTURE_DESKTOP_STATE = "working"
 
 
 @dataclass(frozen=True)
@@ -63,7 +65,7 @@ def _visual(as_of, kind, text, *, late=False):
 
 def _segments(frames):
     return [dict(first_observed_at=frame["observed_at"], last_observed_at=frame["observed_at"],
-                 activity_kind=frame["activity_kind"], state="working", summary=frame["summary"],
+                 activity_kind=frame["activity_kind"], state=_FIXTURE_DESKTOP_STATE, summary=frame["summary"],
                  scene_observed_at=frame["observed_at"], summary_observed_at=frame["observed_at"],
                  sample_count=1, visual_observations=[frame]) for frame in frames]
 
@@ -93,7 +95,7 @@ def _case(id, scenario, tick, expected, annotation, samples, *, focus=False, pen
     frames = [_visual(START + timedelta(seconds=offset), kind, text) for offset, kind, text in samples]
     last = frames[-1]
     visible = datetime.fromisoformat(last["observed_at"])
-    current = dict(observed_at=visible.isoformat(), state="working", activity_kind=last["activity_kind"],
+    current = dict(observed_at=visible.isoformat(), state=_FIXTURE_DESKTOP_STATE, activity_kind=last["activity_kind"],
                    summary=last["summary"], reason_codes=[], context_revision=1 + tick,
                    valid_until=(at + timedelta(seconds=20)).isoformat())
     phase = dict(id="synthetic-focus", version=1, kind="focus", state="running",

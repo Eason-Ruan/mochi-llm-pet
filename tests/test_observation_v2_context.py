@@ -35,7 +35,7 @@ def record_frame(store, activity_id, offset, kind, *, scene="video", summary=Non
     ), processed_at=at(offset if available is None else available), realtime_eligible=not late)
 
 
-def publish(store, seconds, *, state="working", kind="work", summary=None, revision=1, latency=0):
+def publish(store, seconds, *, state="using", kind="work", summary=None, revision=1, latency=0):
     observed = NOW + timedelta(seconds=seconds)
     store.save_observation(
         Observation(kind, state, summary, (), observed, observed + timedelta(seconds=15), revision),
@@ -71,7 +71,7 @@ def test_context_is_as_of_and_preserves_history_when_current_changes_or_expires(
             NOW - timedelta(seconds=seconds) for seconds in (150, 105, 59)
         ]
         assert context.history.to_dict()["stats"]["state_counts"] == {
-            "working": 4, "available": 1, "away": 0, "unknown": 0,
+            "using": 4, "available": 1, "away": 0, "unknown": 0,
         }
 
         store.invalidate_current(NOW + timedelta(seconds=3))
@@ -86,10 +86,10 @@ def test_context_is_as_of_and_preserves_history_when_current_changes_or_expires(
 def test_history_prioritizes_available_and_away_and_counts_omissions(tmp_path):
     path = tmp_path / "live.sqlite"
     entries = [
-        ("working", "work"), ("available", "work"), ("working", "study"),
-        ("away", "study"), ("unknown", "unknown"), ("working", "work"),
-        ("available", "leisure"), ("away", "leisure"), ("working", "work"),
-        ("unknown", "work"), ("available", "work"), ("working", "study"),
+        ("using", "work"), ("available", "work"), ("using", "study"),
+        ("away", "study"), ("unknown", "unknown"), ("using", "work"),
+        ("available", "leisure"), ("away", "leisure"), ("using", "work"),
+        ("unknown", "work"), ("available", "work"), ("using", "study"),
     ]
     with ObservationStore(path, live=True) as store:
         for index, (state, kind) in enumerate(entries):
@@ -98,7 +98,7 @@ def test_history_prioritizes_available_and_away_and_counts_omissions(tmp_path):
     assert [segment.summary for segment in history.segments] == ["1", "3", "6", "7", "8", "9", "10", "11"]
     assert history.total_samples == 12
     assert history.omitted_segment_count == 4
-    assert dict(history.state_counts) == {"working": 5, "available": 3, "away": 2, "unknown": 2}
+    assert dict(history.state_counts) == {"using": 5, "available": 3, "away": 2, "unknown": 2}
 
 
 def test_live_restart_retains_history_without_reusing_previous_current(tmp_path):
@@ -134,12 +134,16 @@ def test_legacy_logs_supply_history_without_authorizing_current(tmp_path):
                 summary TEXT, reason_codes TEXT, observed_at TEXT, valid_until TEXT, context_revision INTEGER
             )
         """)
-        connection.execute("INSERT INTO effective_observations VALUES (1,'work','available','screen','[]',?,?,1)",
+        connection.execute("INSERT INTO effective_observations VALUES (1,'work','working','screen','[]',?,?,1)",
                            (NOW.isoformat(), (NOW + timedelta(seconds=15)).isoformat()))
     reader = ObservationContextReader(path)
     context = reader.read_observation_context(NOW)
     assert context.current is None and context.current_status == "context_changed"
     assert context.history.recent[-1].summary == "screen"
+    assert context.history.recent[-1].state == "using"
+    history = context.history.to_dict()
+    assert history["segments"][0]["state"] == history["recent"][0]["state"] == "using"
+    assert history["stats"]["state_counts"] == {"using": 1, "available": 0, "away": 0, "unknown": 0}
     with pytest.raises(ValueError, match="dedicated live database"):
         ObservationStore(path, live=True)
 
@@ -194,7 +198,7 @@ def test_scene_visual_outlives_history_range_while_sampler_is_current(tmp_path):
             activity_kind="work", scene_elements=("page canvas",),
         ), processed_at=NOW)
         store.save_observation(
-            Observation("work", "working", "The visible interface includes page canvas.",
+            Observation("work", "using", "The visible interface includes page canvas.",
                         ("screen_context",), NOW, None, 1, visual_capture_id="retained"),
             published_at=NOW, monotonic_s=100,
         )
@@ -272,7 +276,7 @@ def test_activity_history_keeps_distinct_visual_times_under_existing_sharing_con
         for seconds in (10, 40, 70, 100):
             publish(store, seconds)
         store.save_observation(Observation(
-            "work", "working", None, ("screen_context",), at(121), None, 2, visual_capture_id="capture-120",
+            "work", "using", None, ("screen_context",), at(121), None, 2, visual_capture_id="capture-120",
         ), published_at=at(121), monotonic_s=121)
 
         context = reader.read_realtime_context(at(121), monotonic_s=121, policy_generation=9)
@@ -639,7 +643,7 @@ def test_system2_reads_history_but_soft_reminder_requires_current_evidence(tmp_p
     path = tmp_path / "live.sqlite"
     clock = FakeClock(NOW)
     with ObservationStore(path, live=True) as store:
-        publish(store, -90, state="working", summary="Working in the editor")
+        publish(store, -90, state="using", summary="Working in the editor")
         publish(store, -30 if scenario == "expired" else -5, state="available", summary="Switch observed")
         if scenario == "changed":
             store.invalidate_current(NOW - timedelta(seconds=2))

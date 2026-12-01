@@ -87,8 +87,8 @@ jev = {
 }
 data = {
     "now": at(0), "privacy_token": "generation-one", "desktop_status": "active", "runs": [jev, run],
-    "observation": {"status": "fresh", "observed_at": at(-19), "state": "working", "activity_kind": "work",
-                    "summary": "Work notes"},
+    "observation": {"status": "fresh", "observed_at": at(-19), "state": "using", "activity_kind": "leisure",
+                    "summary": "Reading for fun"},
 }
 reads = []
 block = None
@@ -140,10 +140,10 @@ assert len(reads) == 1 and reads[0] != get_ident() and panel.isVisible()
 assert "Mochi displayed the focus suggestion." in text("detail")
 assert text("wake-reasons") == "Focus follow-up · Scheduled follow-up"
 assert text("observation-value") == "11:52:11"
-assert text("observation-state") == "● Work / Using"
+assert text("observation-state") == "● Leisure / Using"
 set_language("zh")
 panel._render()
-assert text("observation-state") == "● 工作 / 使用中"
+assert text("observation-state") == "● 休闲 / 使用中"
 set_language("en")
 panel._render()
 assert text("initial-observation") == "Initial observation 11:51:56"

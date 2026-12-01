@@ -115,8 +115,8 @@ def main():
     def cancelled(key):
         return not panel.pending and view(key).get('status') == 'cancelled' and not p.cards
 
-    def working():
-        w.state.setCurrentText('working')
+    def apply_using():
+        w.state.setCurrentText('using')
         w.correction_ttl.setValue(300)
         w.correction_apply.click()
 
@@ -165,10 +165,10 @@ def main():
         (lambda: advance(1), lambda: shown('hard'), 'snoozed_occurrence_redisplayed'),
         (complete, lambda: not panel.pending and view('hard').get('status') == 'completed' and not p.cards, 'c_complete'),
         (late_old_request, lambda: not p.cards, 'late_completed_request_rejected'),
-        (working, lambda: w.latest['observation']['estimate']['state'] == 'working', 'working_context'),
+        (apply_using, lambda: w.latest['observation']['estimate']['state'] == 'using', 'using_context'),
         (lambda: create('柔性提醒', 'soft', 5, 10), lambda: created('soft', '柔性提醒'), 'soft_draft'),
         (confirm, lambda: registered('soft'), 'soft_confirm'),
-        (lambda: advance(5), lambda: advanced() and not p.cards, 'soft_waits_while_working'),
+        (lambda: advance(5), lambda: advanced() and not p.cards, 'soft_waits_while_using'),
         (lambda: advance(10), lambda: shown('soft'), 'soft_deadline_fallback'),
         (lambda: card('soft').cancel.click(), lambda: cancelled('soft'), 'c_cancel_displayed'),
         (lambda: create('等待修改', delay=30), lambda: created('cancel', '等待修改'), 'editable_draft'),

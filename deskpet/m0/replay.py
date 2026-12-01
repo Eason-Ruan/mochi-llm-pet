@@ -9,6 +9,7 @@ from typing import Any
 from deskpet.contracts import (DecisionEnvelope, DisplayReceipt, ProposedPlan,
                               RawSignals, UserCorrection, Scenario, SessionCommand, TaskCommand, ToolCall)
 from deskpet.mocks.clock import FakeClock
+from deskpet.observation_states import normalize_observation_state
 from .composition import build_environment, provenance
 from .trace import summarize
 
@@ -51,10 +52,16 @@ def _check(expected: dict, actual: dict) -> list[str]:
         if name in expected and actual[name] != expected[name]:
             failures.append(f"{name}: expected {expected[name]!r}, got {actual[name]!r}")
     for key, value in expected.get("observation", {}).items():
+        if key in {"state", "estimated_state"}:
+            value = normalize_observation_state(value)
         if key not in actual["observation"] or actual["observation"][key] != value:
             failures.append(f"observation.{key}: expected {value!r}, got {actual['observation'].get(key)!r}")
-    if "observation_states" in expected and actual["observation_states"] != expected["observation_states"]:
-        failures.append(f"observation_states: expected {expected['observation_states']!r}, got {actual['observation_states']!r}")
+    if "observation_states" in expected:
+        states = expected["observation_states"]
+        if isinstance(states, list):
+            states = [normalize_observation_state(state) for state in states]
+        if actual["observation_states"] != states:
+            failures.append(f"observation_states: expected {states!r}, got {actual['observation_states']!r}")
     for kind, count in expected.get("events", {}).items():
         found = actual["event_counts"].get(kind, 0)
         if found != count:

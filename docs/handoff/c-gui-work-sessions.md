@@ -86,4 +86,4 @@ uv run --offline python -m deskpet.m0 gui --profile scenario --adapters examples
 
 C 接收服务线程发布的 ObservationFrame。worker 在 read/pump 刷新后发布 snapshot() 的缓存结果，界面重绘直接使用收到的帧。显示 raw 来源、采样能力、失败项、采集时间和截止时间，按 estimated.based_on_sample_id 展开基础估计的 evidence_details。将 observation.estimate 作为任务当前使用的状态，并单列纠正来源（手工 user、自动 smoke 为 automation）、原因、创建时间、截止时间及 correction_status。scenario 中的原始信号注入与用户纠正各有入口。live 的输入来自主线程桌面采样，向 worker 传结构化样本。用户只提交合法状态、原因与有效期，清除动作交由管线处理。工作段开始或任务卡出现都不能自动生成用户标签。
 
-在「Observation · 采样 / 估计 / 纠正」页保留 Editor、idle 15 秒和 30 秒样本有效期，点击「提交模拟原始采样」，基础估计应为 available。选 working、写明原因、将纠正有效期设为 5 秒，点击「应用用户纠正」，检查 effective 已变、raw 和基础估计仍可追溯。快进越过纠正有效期，分别检查原始证据仍新鲜与已经失效两种结果。[A 的交接](observation.md) · [观察契约](../contracts/observation.md)
+在「Observation · 采样 / 估计 / 纠正」页保留 Editor、idle 15 秒和 30 秒样本有效期，点击「提交模拟原始采样」，基础估计应为 available。选 using、写明原因、将纠正有效期设为 5 秒，点击「应用用户纠正」，检查 effective 已变、raw 和基础估计仍可追溯。快进越过纠正有效期，分别检查原始证据仍新鲜与已经失效两种结果。[A 的交接](observation.md) · [观察契约](../contracts/observation.md)

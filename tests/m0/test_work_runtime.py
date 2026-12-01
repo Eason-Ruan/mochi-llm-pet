@@ -184,6 +184,16 @@ def test_plan_validation_prevents_partial_effects(environment):
     assert runtime.saved_observations == []
 
 
+def test_saved_observation_uses_canonical_state_and_deduplicates_legacy_input(environment):
+    runtime = environment[-1]
+    call = call_for(environment, "save_important_observation", {"state": "working", "evidence": ["input_active"]})
+    canonical = call.model_copy(update={"args": {**call.args, "state": "using"}})
+
+    assert runtime.execute(call).status == "succeeded"
+    assert runtime.execute(canonical).status == "duplicate"
+    assert [record["state"] for record in runtime.saved_observations] == ["using"]
+
+
 def test_plan_budget_and_expiry(environment):
     clock, _, _, _, _, _, runtime = environment
     call = call_for(environment, "save_important_observation", {"state": "available", "evidence": ["user"]}, expires=1)

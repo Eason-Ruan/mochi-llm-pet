@@ -2,7 +2,7 @@ import pytest
 
 from deskpet.system2.host import _result_reply
 from deskpet.system2.intent import allows, chat_grants, proposal_button_grants
-from deskpet.system2.semantic_policy import semantic_background_grants
+from deskpet.system2.semantic_policy import background_grants, semantic_background_grants
 from deskpet.system2.tool_schema import READ_TOOLS, tool_definitions
 
 
@@ -47,6 +47,16 @@ def test_unknown_state_does_not_cancel_background_grants_or_authorize_writes():
     assert "proposal.offer" not in grants
     assert "focus_suggestion" not in grants["decision.recheck"]["purposes"]
     assert "reminder.present" in grants
+
+
+@pytest.mark.parametrize("state", ["using", "working", "available"])
+def test_legacy_background_focus_grant_recognizes_desktop_use(state, monkeypatch):
+    monkeypatch.setenv("MOCHI_SYSTEM2_SEMANTIC_BACKGROUND", "0")
+    context = {"current_status": "fresh", "current": {"state": state, "activity_kind": "leisure"},
+               "opportunity_id": "slot", "enabled_settings": {"auto_adjust": True}, "eligible_items": []}
+    grants = background_grants(context)
+    assert "phase.start" in grants["proposal.offer"]["functions"]
+    assert ("pet.present" in grants) == (state == "available")
 
 
 @pytest.mark.parametrize("utterance", [

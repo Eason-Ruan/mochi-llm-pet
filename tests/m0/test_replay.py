@@ -232,7 +232,7 @@ def test_sampling_and_estimator_factories_can_be_replaced_independently(monkeypa
     calls.clear()
     estimator_only = build_observation_environment(adapters={"state_estimator":name+":make_estimator"})
     frame = estimator_only.observations.snapshot()
-    assert frame.observation.estimate.state == "working"
+    assert frame.observation.estimate.state == "using"
     assert frame.estimated.source == "model"
     assert "sampling_factory" not in calls
     calls.clear()

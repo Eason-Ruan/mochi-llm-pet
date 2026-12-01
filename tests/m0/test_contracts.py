@@ -1,5 +1,7 @@
 """Boundary checks shared by producers, consumers and mock adapters."""
 from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
 import subprocess
 import sys
 import pytest
@@ -59,6 +61,22 @@ def test_unknown_remains_valid_without_claiming_focus():
     assert obs.estimate.evidence == ()
 
 
+def test_legacy_observation_json_emits_canonical_using_state():
+    examples = json.loads(Path('docs/contracts/examples.json').read_text())
+    snapshot = next(obs for obs in examples['models']['Observation'] if obs.get('correction'))
+    snapshot['correction']['state'] = 'working'
+    snapshot['estimate']['state'] = 'working'
+    snapshot['estimate']['evidence_details'][0]['value'] = 'working'
+    snapshot['application'] = 'working'
+
+    observation = Observation.model_validate_json(json.dumps(snapshot)).model_dump(mode='json')
+
+    assert observation['correction']['state'] == 'using'
+    assert observation['estimate']['state'] == 'using'
+    assert observation['estimate']['evidence_details'][0]['value'] == 'using'
+    assert observation['application'] == 'working'
+
+
 @pytest.mark.parametrize('seconds', [float('nan'), float('inf'), -1, 1e300])
 def test_clock_rejects_invalid_advances_without_partial_state(seconds):
     from deskpet.mocks.clock import FakeClock
@@ -89,8 +107,6 @@ def test_default_trace_file_is_one_run_and_sink_failure_preserves_business_fact(
 
 
 def test_recovery_fixture_is_valid_and_explicitly_pending_real_persistence():
-    import json
-    from pathlib import Path
     from deskpet.contracts import RecoveryFixture
     data=json.loads(Path('docs/contracts/recovery-fixture.json').read_text())
     fixture=RecoveryFixture.model_validate(data)

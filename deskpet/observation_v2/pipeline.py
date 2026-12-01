@@ -380,7 +380,7 @@ class ObservationStore(ActivityStore):
                     SET publication_cursor = ?, published_monotonic_s = ?, valid_until_monotonic_s = ?
                     WHERE singleton = 1
                 """, (cursor.lastrowid, monotonic_s, deadline))
-                if (observation.state in {"working", "away"} and monotonic_s is not None
+                if (observation.state in {"using", "away"} and monotonic_s is not None
                         and observation.observed_at <= published_at
                         and (scene_scoped or published_at < observation.valid_until)):
                     self._record_live_departure(observation.state)

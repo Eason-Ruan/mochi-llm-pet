@@ -18,7 +18,7 @@ CANDIDATE_INSTRUCTIONS = (
     "Does any candidate need review before the next tick? Set aside a candidate with pending_offer=true, "
     "same_opportunity=true and last_feedback=unanswered. For focus_pause, match the latest capture to "
     "activity.scene_observed_at in fresh, current activity. Use each capture's activity_kind and summary. "
-    "A player alone does not establish purpose."
+    f"A player alone does not establish purpose. {jev_api.OBSERVATION_STATE_INSTRUCTIONS}"
 )
 CANDIDATE_DECISIONS = {
     "wake_system2": (

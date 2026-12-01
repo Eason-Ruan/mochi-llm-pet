@@ -171,23 +171,23 @@ def test_focus_offer_while_working_without_habit_task_or_available_slot(business
     from deskpet.system2.semantic_policy import background_grants
 
     business.auto_adjust()
-    snapshot = business.publish(71, "working")
+    snapshot = business.publish(71, "using")
     assert snapshot["opportunity_id"] is None
-    context = {"current_status": "fresh", "current": {"state": "working"},
+    context = {"current_status": "fresh", "current": {"state": "using"},
                "enabled_settings": {"auto_adjust": True}, "eligible_items": []}
     grants = background_grants(context)
     assert {"proposal.offer", "pet.present"} <= grants.keys()
     assert "reminder.present" not in grants
     business.clock.advance(16)
-    business.publish(72, "working")
+    business.publish(72, "using")
     offer = business.command("proposal.offer", _offer(), "work-focus", origin="agent", snapshot=snapshot)
     assert business.tools.permit_presentation(offer.delivery_id)
     assert business.tools.validate_presentation(offer.delivery_id)
     assert business.phases.current_phase() is None
-    business.publish(73, "working")
+    business.publish(73, "using")
     assert business.tools.validate_presentation(offer.delivery_id)
     business.publish(74, "away")
-    business.publish(75, "working")
+    business.publish(75, "using")
     assert not business.tools.validate_presentation(offer.delivery_id)
 
 
@@ -196,7 +196,7 @@ def test_background_pause_card_changes_focus_only_on_acceptance(business, answer
     business.auto_adjust()
     focus = business.command("phase.start", {"kind": "focus", "planned_duration_s": 900}, "focus")
     target = {"id": focus.view["id"], "expected_version": focus.actual_version}
-    snapshot = business.publish(71, "working")
+    snapshot = business.publish(71, "using")
 
     assert business.command(
         "phase.pause", target, "direct-background-pause", origin="agent", snapshot=snapshot,
@@ -237,7 +237,7 @@ def test_focus_refusal_survives_restart_until_proposal_expires(business):
     refused = business.command("proposal.offer", _offer(), "retry", origin="agent", snapshot=same_slot)
     assert refused.error_code == "ALREADY_RESOLVED"
     business.clock.advance(1)
-    business.publish(73, "working")
+    business.publish(73, "using")
     business.clock.advance(1)
     next_slot = business.publish(74)
     next_offer = business.command("proposal.offer", _offer(), "new-opportunity", origin="agent", snapshot=next_slot)
@@ -245,7 +245,7 @@ def test_focus_refusal_survives_restart_until_proposal_expires(business):
     assert next_offer.subject_ref == first.subject_ref
 
     business.clock.advance(5 * 60 - 3)
-    fresh = business.publish(75, "working")
+    fresh = business.publish(75, "using")
     new_offer = business.command("proposal.offer", _offer(1200), "new-focus", origin="agent", snapshot=fresh)
     assert new_offer.status == "pending" and new_offer.actual_version == 1
     assert new_offer.subject_ref != first.subject_ref and new_offer.delivery_id

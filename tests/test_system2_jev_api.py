@@ -11,7 +11,7 @@ from deskpet.system2.jev_api import JevClient, JevSettings
 SETTINGS = JevSettings(enabled=True, api_key="test-only-bearer")
 CRITERIA = {"stay_quiet": "Avoid interrupting", "open_system2": "Evaluate new evidence"}
 STATE = {
-    "activity": {"kind": "working", "summary": None},
+    "activity": {"kind": "leisure", "state": "using", "summary": None},
     "phase": {"kind": "focus", "goal_summary": None},
 }
 
@@ -59,6 +59,9 @@ def test_jev_uses_one_fixed_recipient_and_parses_choice_and_usage(monkeypatch, c
     (question,) = data["questions"].values()
     assert question["type"] == "choice"
     assert question["criteria"] == CRITERIA
+    assert "activity.state value using means the local desktop is in use" in question["instructions"]
+    assert "work, study, or leisure" in question["instructions"]
+    assert "Use activity.kind and any available visual evidence" in question["instructions"]
     assert result.status == "ok"
     assert result.latency_ms >= 0
     assert result.choice == "stay_quiet"

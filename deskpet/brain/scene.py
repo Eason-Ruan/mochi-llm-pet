@@ -63,14 +63,14 @@ def infer_activity(world: WorldSnapshot) -> str:
     if cg in ("youtube", "video", "media"):
         return "watching a video"
     if cg == "code":
-        return "coding / working"
+        return "coding"
     if cg == "terminal":
-        return "typing commands / working"
+        return "typing commands"
     if cg == "web":
         return "browsing the web"
     if any(g in proc for g in ("game", "steam", "minecraft", "league", "valorant")):
         return "playing a game"
-    return "busy at the computer"
+    return "using the computer"
 
 
 def context_hints(world: WorldSnapshot, hour: int) -> list[str]:

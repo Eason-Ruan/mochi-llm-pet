@@ -26,6 +26,13 @@ def _background(context, *wakes):
     )
 
 
+@pytest.mark.parametrize("prompt", [SYSTEM_PROMPT, PROMPT_CORE])
+def test_observation_state_and_activity_are_independent_in_both_prompts(prompt):
+    assert "state=using 表示正在使用桌面" in prompt
+    assert "activity_kind=leisure、state=using 可以同时成立" in prompt
+    assert "working" not in prompt
+
+
 def test_real_chat_loads_all_three_static_sections_with_a_small_initial_snapshot():
     selection = select_prompt(
         "user", {"kind": "user_message", "trigger_reasons": ["user_message"]}, _context(), {},

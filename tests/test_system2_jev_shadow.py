@@ -62,7 +62,7 @@ def _records(host, count=1):
     pytest.fail("Jev shadow record did not complete")
 
 
-def _tick(business, *, revision=None, state="working"):
+def _tick(business, *, revision=None, state="using"):
     business.clock.advance(30)
     if revision is not None:
         with business.observations.connection:
@@ -266,7 +266,7 @@ def test_permission_and_material_evidence_are_checked_at_send_and_completion(run
             business.publish(72, "available")
         elif change == "routine_cursor":
             business.clock.advance(0.1)
-            business.publish(72, "working")
+            business.publish(72, "using")
         release_send.set()
         if change not in {"phase", "scene"}:
             assert sent.wait(4)

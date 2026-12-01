@@ -5,7 +5,7 @@
     {
       "component_id": "title",
       "type": "text",
-      "label": "当前工作状态"
+      "label": "当前电脑使用状态"
     },
     {
       "component_id": "card",
@@ -24,7 +24,7 @@
       "label": "状态",
       "data_key": "state",
       "options": [
-        "working",
+        "using",
         "available",
         "away",
         "unknown"
@@ -49,7 +49,7 @@
     "evidence": [
       "样例输入，不代表真实用户标签"
     ],
-    "state": "working",
+    "state": "using",
     "reason": "",
     "defaults": {
       "ttl_s": 30

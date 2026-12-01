@@ -59,7 +59,7 @@ class Desktop:
             self.database, items=self.items, phases=self.phases, settings=self.settings, scheduler=self.scheduler,
         )
 
-    def publish(self, revision, summary, *, state="working"):
+    def publish(self, revision, summary, *, state="using"):
         now = self.clock.wall_now()
         with self.observation.connection:
             self.observation._record_live_sample(now, self.clock.monotonic_now())

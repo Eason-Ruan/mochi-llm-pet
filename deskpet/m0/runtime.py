@@ -7,13 +7,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, field_validator
 
 from deskpet.contracts import (
     ErrorCode, ProposedPlan, SessionCommand, ToolCall, ToolResult,
 )
+from deskpet.observation_states import ObservationState, normalize_observation_state
 
 
 if TYPE_CHECKING:
@@ -55,7 +56,7 @@ class _PomodoroArgs(_Args):
 
 class _ObservationArgs(_Args):
     evidence: list[str] = Field(min_length=1, max_length=20)
-    state: str = Field(pattern=r"^(working|available|away|unknown)$")
+    state: Annotated[ObservationState, BeforeValidator(normalize_observation_state)]
 
 
 class _Step(_Args):

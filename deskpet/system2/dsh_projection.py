@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 import math
 
 from deskpet.contracts.models import REMINDER_TIMING_CONTEXT_LIMIT
+from deskpet.observation_states import OBSERVATION_STATES, normalize_observation_state
 from deskpet.observation_v2.context import (
     CAPTURE_HEALTH_REASONS, CAPTURE_HEALTH_STATUSES, CAPTURE_HEALTH_TIMES, VISUAL_OBSERVATION_LIMIT,
 )
@@ -14,6 +15,7 @@ from deskpet.observation_v2.state import _KINDS, _REASONS
 from deskpet.observation_v2.vision import validated_scene_elements, validated_visible_changes
 
 from .contact_history import CONTACT_LIMIT, PROPOSAL_LIFECYCLES, PROPOSAL_PHASE_KINDS
+from .semantic_policy import normalize_recent_decision
 from .timing_context import REMINDER_TIMES, VAGUE_DELAY
 
 _CONTEXT_FIELDS = {
@@ -23,7 +25,6 @@ _CONTEXT_FIELDS = {
     "selected_recovery", "recent_user_actions", "candidate_items_truncated", "candidate_habits_truncated",
     "phase_elapsed", "phase_predecessor",
 }
-_STATES = {"working", "available", "away", "unknown"}
 _CURRENT_STATUSES = {"fresh", "expired", "context_changed", "no_data"}
 _PRIVATE_FIELDS = {
     "summary", "summaries", "summary_samples", "screenshot", "screenshots", "image",
@@ -82,7 +83,7 @@ def _sample(value: dict, *, current: bool, share: bool) -> dict:
     result = {
         "observed_at": _stamp(value.get("observed_at")),
         "activity_kind": _enum(value.get("activity_kind"), _KINDS, "unknown"),
-        "state": _enum(value.get("state"), _STATES, "unknown"),
+        "state": _enum(normalize_observation_state(value.get("state")), OBSERVATION_STATES, "unknown"),
         "reason_codes": [reason for reason in reasons if isinstance(reason, str) and reason in _REASONS]
         if isinstance(reasons, list) else [],
     }
@@ -103,7 +104,7 @@ def _segment(value: dict, *, share: bool) -> dict:
         "first_observed_at": _stamp(value.get("first_observed_at")),
         "last_observed_at": _stamp(value.get("last_observed_at")),
         "activity_kind": _enum(value.get("activity_kind"), _KINDS, "unknown"),
-        "state": _enum(value.get("state"), _STATES, "unknown"),
+        "state": _enum(normalize_observation_state(value.get("state")), OBSERVATION_STATES, "unknown"),
         "sample_count": _count(value.get("sample_count")),
     }
     if share:
@@ -339,7 +340,7 @@ def include_candidate_timing_context(value: dict, result: dict, *, share: bool,
 def project_context(value: dict, *, share: bool, document_sources: tuple[str, ...] = (),
                     windows: tuple[str, ...] = (), focus_evidence: bool = False,
                     host_projected_timing_context: bool = False) -> dict:
-    result = {key: _clean(data) for key, data in value.items() if key in _CONTEXT_FIELDS}
+    result = project_business_result({key: data for key, data in value.items() if key in _CONTEXT_FIELDS})
     include_candidate_timing_context(value, result, share=share or host_projected_timing_context)
     if "recent_contacts" in value:
         result["recent_contacts"] = [_contact(item) for item in _items(value["recent_contacts"], CONTACT_LIMIT)]
@@ -360,9 +361,12 @@ def project_context(value: dict, *, share: bool, document_sources: tuple[str, ..
             )}
             counts = stats.get("state_counts")
             if isinstance(counts, dict):
-                result["history"]["stats"]["state_counts"] = {
-                    state: _count(count) for state, count in counts.items() if state in _STATES
-                }
+                state_counts = {}
+                for state, count in counts.items():
+                    state = normalize_observation_state(state)
+                    if state in OBSERVATION_STATES:
+                        state_counts[state] = state_counts.get(state, 0) + _count(count)
+                result["history"]["stats"]["state_counts"] = state_counts
     if isinstance(signals := value.get("current_context"), dict):
         idle = signals.get("idle_s")
         locked = signals.get("screen_locked")
@@ -500,7 +504,12 @@ def project_input(payload: dict, *, share: bool, document_sources: tuple[str, ..
 
 
 def project_business_result(value: dict) -> dict:
-    return _clean(value)
+    result = _clean(value)
+    if isinstance(decisions := result.get("recent_decisions"), list):
+        result["recent_decisions"] = [
+            normalize_recent_decision(decision) for decision in decisions if isinstance(decision, dict)
+        ]
+    return result
 
 
 def project_tool_result(name: str, value: dict, *, share: bool, document_sources: tuple[str, ...] = (),

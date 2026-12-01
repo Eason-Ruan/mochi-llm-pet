@@ -183,20 +183,20 @@ def offer_next_round(invoke, *, kind="focus", level="actionable", predecessor=No
     })
 
 
-def test_next_focus_bubble_survives_working_and_available_in_the_same_activity(desktop):
+def test_next_focus_bubble_survives_using_and_available_in_the_same_activity(desktop):
     runtime, env, engine, store = desktop
     elapsed = elapsed_focus(env, "previous-round")
     publish_work = work_publications(env, store)
-    publish_work("working")
+    publish_work("using")
     assert runtime.host.pump()  # The first elapsed wake left the decision open.
     runtime.scheduler.schedule_recheck(purpose="focus_suggestion", run_at=env.clock.wall_now() + timedelta(seconds=1))
-    publish_work("working")
+    publish_work("using")
     runtime.scheduler.poll()
     offers = []
 
     def offer(turn, invoke):
         assert "focus_suggestion" in turn["event"]["trigger_reasons"]
-        for state in ("unknown", "available", "available", "working"):
+        for state in ("unknown", "available", "available", "using"):
             publish_work(state)
         offers.append(offer_next_round(invoke))
 
@@ -209,7 +209,7 @@ def test_next_focus_bubble_survives_working_and_available_in_the_same_activity(d
     generation = queued["presentation_generation"]
     publish_work("available")
     assert runtime.gateway.permit_presentation(delivery, generation=generation)
-    publish_work("working")
+    publish_work("using")
     assert runtime.gateway.validate_presentation(delivery, generation=generation)
     assert runtime.gateway.ack_presentation(delivery, displayed=True, generation=generation)
     assert env.sessions.current_phase() == elapsed
@@ -222,7 +222,7 @@ def test_next_focus_bubble_rechecks_intervening_departures(desktop, when, detour
     runtime, env, engine, store = desktop
     elapsed_focus(env, "previous-round")
     publish_work = work_publications(env, store)
-    publish_work("working")
+    publish_work("using")
     if detour == "legacy":
         with store.connection:
             store.connection.execute("UPDATE effective_observations SET activity_id=NULL")
@@ -232,7 +232,7 @@ def test_next_focus_bubble_rechecks_intervening_departures(desktop, when, detour
         if detour == "away":
             publish_work("away")
         elif detour == "non_work":
-            publish_work("working", kind="leisure")
+            publish_work("using", kind="leisure")
         elif detour == "window":
             publish_work(window=2)
             publish_work(window=1)
@@ -240,13 +240,13 @@ def test_next_focus_bubble_rechecks_intervening_departures(desktop, when, detour
             publish_work(locked=True)
             publish_work(locked=False)
         elif detour == "scene":
-            publish_work("working", invalidate=True)
+            publish_work("using", invalidate=True)
         elif detour == "meeting":
-            publish_work("working", screen="meeting")
-            publish_work("working", screen="document")
+            publish_work("using", screen="meeting")
+            publish_work("using", screen="document")
         elif detour == "legacy":
             publish_work("available")
-        publish_work("working")
+        publish_work("using")
 
     def offer(_turn, invoke):
         if when == "admission":
@@ -278,12 +278,12 @@ def test_same_work_transition_does_not_authorize_other_proposal_bubbles(desktop,
     runtime, env, engine, store = desktop
     elapsed = elapsed_focus(env, "previous-round")
     publish_work = work_publications(env, store)
-    publish_work("working")
+    publish_work("using")
     offers = []
 
     def offer(_turn, invoke):
         publish_work("available")
-        publish_work("working")
+        publish_work("using")
         offers.append(offer_next_round(invoke, kind=kind, level=level,
                                        predecessor=elapsed if kind == "short_break" else None))
 
@@ -301,14 +301,14 @@ def test_next_focus_bubble_after_sleep_elapsed_has_the_normal_presentation_guard
     env.sessions.record_sleep()
     assert env.sessions.current_phase().state == "elapsed"
     publish_work = work_publications(env, store)
-    publish_work("working")
+    publish_work("using")
     offers = []
 
     def offer(turn, invoke):
         elapsed, = turn["event"]["phase_elapsed"]
         assert elapsed["transition_reason"] == "elapsed_before_sleep"
         publish_work("available")
-        publish_work("working")
+        publish_work("using")
         offers.append(offer_next_round(invoke))
 
     engine.action = offer
@@ -322,7 +322,7 @@ def test_next_focus_bubble_rechecks_a_publication_committed_during_permit(deskto
     runtime, env, engine, store = desktop
     elapsed_focus(env, "previous-round")
     publish_work = work_publications(env, store)
-    publish_work("working")
+    publish_work("using")
     engine.action = lambda turn, invoke: offer_next_round(invoke)
     assert runtime.host.pump()
     queued, = runtime.gateway.pending_presentations()
@@ -563,17 +563,21 @@ def publish(env, store, state, revision, *, app=None, domain=None):
     ), published_at=now, monotonic_s=monotonic_s)
 
 
-def test_pet_observation_followup_replaces_timer_and_requires_meaningful_change(desktop):
+@pytest.mark.parametrize("stored_state", ["using", "working"])
+def test_pet_observation_followup_replaces_timer_and_requires_meaningful_change(desktop, stored_state):
     runtime, env, engine, store = desktop
     scheduler = runtime.scheduler
-    publish(env, store, "working", 1)
+    publish(env, store, "using", 1)
     now = env.clock.wall_now()
     scheduler.schedule_recheck(purpose="pet_presentation", run_at=now + timedelta(seconds=2))
-    scheduler.register_wait(purpose="pet_presentation", valid_until=now + timedelta(seconds=10),
-                            changes=["activity_state"])
+    waiter = scheduler.register_wait(purpose="pet_presentation", valid_until=now + timedelta(seconds=10),
+                                     changes=["activity_state"])
+    with scheduler._transaction() as db:
+        db.execute("UPDATE system2_defer_context SET evidence=? WHERE id=?",
+                   (json.dumps({"activity_state": stored_state}), waiter["waiter_id"]))
 
     env.clock.advance(2)
-    publish(env, store, "working", 2)
+    publish(env, store, "using", 2)
     scheduler.poll()
     assert not runtime.host.pump()
 
@@ -590,7 +594,7 @@ def test_pet_observation_followup_replaces_timer_and_requires_meaningful_change(
 def test_observation_change_before_wait_registration_is_not_lost(desktop):
     runtime, env, engine, store = desktop
     scheduler = runtime.scheduler
-    publish(env, store, "working", 1)
+    publish(env, store, "using", 1)
     snapshot = scheduler.snapshot(env.clock.wall_now())
     env.clock.advance(1)
     publish(env, store, "available", 2)
@@ -618,10 +622,10 @@ def test_foreground_change_before_wait_registration_uses_the_decision_publicatio
 ):
     runtime, env, engine, store = desktop
     scheduler = runtime.scheduler
-    publish(env, store, "working", 1, app="Browser", domain="docs.example")
+    publish(env, store, "using", 1, app="Browser", domain="docs.example")
     snapshot = scheduler.snapshot(env.clock.wall_now())
     env.clock.advance(1)
-    publish(env, store, "working", 2, app=following_app, domain=following_domain)
+    publish(env, store, "using", 2, app=following_app, domain=following_domain)
 
     receipt = scheduler.register_wait(
         purpose="pet_presentation",
@@ -700,7 +704,7 @@ def test_rollback_discards_pending_and_future_semantic_wakes(desktop, monkeypatc
     start(env, "focus", planned_duration_s=10)
     env.clock.advance(10)
     env.sessions.pump()
-    publish(env, store, "working", 1)
+    publish(env, store, "using", 1)
     now = env.clock.wall_now()
     runtime.scheduler.schedule_recheck(purpose="pet_presentation", run_at=now + timedelta(seconds=10))
     runtime.scheduler.register_wait(purpose="focus_suggestion", valid_until=now + timedelta(seconds=25),
@@ -928,7 +932,7 @@ def test_transient_background_failure_retries_one_shot_wake_once(desktop, wake_k
         runtime.scheduler.schedule_recheck(purpose="pet_presentation", run_at=now + timedelta(seconds=1))
         env.clock.advance(1)
     else:
-        publish(env, store, "working", 1)
+        publish(env, store, "using", 1)
         runtime.scheduler.register_wait(purpose="pet_presentation", valid_until=now + timedelta(seconds=25),
                                         changes=["activity_state"])
         env.clock.advance(1)

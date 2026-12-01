@@ -242,7 +242,7 @@ class ScriptedModel:
             signals = json.loads(prompt)
             state = "away" if signals["screen_locked"] is True else "unknown"
             if signals["sustained_activity"]:
-                state = "working"
+                state = "using"
             elif signals["recent_os_input"] and (signals["recently_switched"] or signals["input_recovered"]):
                 state = "available"
             return {"activity_kind": "work" if signals["current_screen"] else "unknown", "state": state,

@@ -364,7 +364,7 @@ class MemoryTaskService:
         self._observation = observation
         if self.enforce_opportunities:
             state = self._effective_state()
-            if state in {"away", "working"}:
+            if state in {"away", "using"}:
                 self._opportunity = {}
             elif state == "available" and not self._opportunity:
                 self._opportunity = {"id": uuid4().hex, "claim": None}

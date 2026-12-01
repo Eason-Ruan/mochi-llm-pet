@@ -855,7 +855,7 @@ class Workbench(QMainWindow):
         correction_group = QGroupBox("用户纠正（独立于原始事实）")
         correction_form = QFormLayout(correction_group)
         self.state = QComboBox()
-        self.state.addItems(["unknown", "working", "available", "away"])
+        self.state.addItems(["unknown", "using", "available", "away"])
         self.state.setObjectName("correction-state")
         self.correction_reason = QLineEdit("用户确认当前状态")
         self.correction_reason.setObjectName("correction-reason")
@@ -876,7 +876,7 @@ class Workbench(QMainWindow):
         self.estimator_controls = QGroupBox("估计器调试（仅可控替身）")
         estimator_form = QFormLayout(self.estimator_controls)
         self.estimator_state = QComboBox()
-        self.estimator_state.addItems(["unknown", "working", "available", "away"])
+        self.estimator_state.addItems(["unknown", "using", "available", "away"])
         self.estimator_evidence = QLineEdit("scripted_estimator")
         self.estimator_ttl = QSpinBox()
         self.estimator_ttl.setRange(1, 3600)
@@ -1340,7 +1340,7 @@ class Workbench(QMainWindow):
         """Exercise the same widget handlers; no direct domain adapter access."""
         self.delay.setValue(0 if self.args.profile == "live-smoke" else 10)
         self.mode.setCurrentText("hard")
-        self.state.setCurrentText("working")
+        self.state.setCurrentText("using")
         self.correction_ttl.setValue(300)
         self.correction_apply.click()
         self._smoke_steps = [
@@ -1386,8 +1386,8 @@ class Workbench(QMainWindow):
             self.raw_foreground_cap.setChecked(True)
             self.raw_idle_cap.setChecked(True)
             self.raw_submit.click()
-        def apply_working():
-            self.state.setCurrentText("working")
+        def apply_using():
+            self.state.setCurrentText("using")
             self.correction_reason.setText("联调：用户纠正优先")
             self.correction_ttl.setValue(30)
             self.correction_apply.click()
@@ -1404,7 +1404,7 @@ class Workbench(QMainWindow):
             self.raw_ttl.setValue(1)
             self.raw_submit.click()
         def short_correction():
-            self.state.setCurrentText("working")
+            self.state.setCurrentText("using")
             self.correction_ttl.setValue(1)
             self.correction_apply.click()
         return [
@@ -1412,10 +1412,10 @@ class Workbench(QMainWindow):
             (raw_available, lambda: bool(frame().get("raw")) and
              frame().get("estimated", {}).get("based_on_sample_id") == frame()["raw"]["sample_id"] and
              frame()["raw"].get("application") == "Editor", "raw_to_estimate"),
-            (apply_working, lambda: frame().get("correction_status") == "active" and
-             frame().get("observation", {}).get("estimate", {}).get("state") == "working", "user_correction_applied"),
+            (apply_using, lambda: frame().get("correction_status") == "active" and
+             frame().get("observation", {}).get("estimate", {}).get("state") == "using", "user_correction_applied"),
             (change_raw, lambda: frame().get("raw", {}).get("application") == "Viewer" and
-             frame().get("observation", {}).get("estimate", {}).get("state") == "working", "raw_does_not_override_user"),
+             frame().get("observation", {}).get("estimate", {}).get("state") == "using", "raw_does_not_override_user"),
             (lambda: self.correction_clear.click(), lambda: frame().get("correction_status") == "cleared" and
              frame().get("observation", {}).get("estimate", {}).get("state") == frame().get("estimated", {}).get("state"), "clear_restores_estimate"),
             (new_task, lambda: "gui-3" in self.views, "observation_task_created"),
@@ -1428,7 +1428,7 @@ class Workbench(QMainWindow):
              frame().get("observation", {}).get("estimate", {}).get("state") == "unknown", "expired_raw_unknown"),
             (lambda: self._inject("late-decision"), lambda: any(r.get("error_code") == "STALE_CONTEXT" for r in self.results), "expired_context_rejected"),
             (short_correction, lambda: frame().get("correction_status") == "active" and
-             frame().get("observation", {}).get("estimate", {}).get("state") == "working", "correction_without_fresh_raw"),
+             frame().get("observation", {}).get("estimate", {}).get("state") == "using", "correction_without_fresh_raw"),
             (lambda: self.observation_advance_button.click(),
              lambda: frame().get("correction_status") == "expired" and
              frame().get("observation", {}).get("estimate", {}).get("state") == "unknown", "correction_expired"),

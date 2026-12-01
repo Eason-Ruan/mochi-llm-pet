@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayou
 
 from deskpet.desktop_profile import THINKING_WINDOW_TITLE
 from deskpet.i18n import tr
+from deskpet.observation_states import normalize_observation_state
 from deskpet.timezones import resolve_timezone
 
 from .refine_icons import icon
@@ -897,8 +898,9 @@ class ThinkingWindow(QFrame):
         elif active:
             kind = _label({"work": ("工作", "Work"), "study": ("学习", "Study"), "leisure": ("休闲", "Leisure"),
                            "other": ("其他", "Other")}, obs.get("activity_kind"), ("分类未知", "Unknown activity"))
-            state = _label({"working": ("使用中", "Using"), "available": ("可用", "Available"),
-                            "away": ("离开", "Away")}, obs.get("state"), ("状态未知", "Unknown state"))
+            state = _label({"using": ("使用中", "Using"), "available": ("可用", "Available"),
+                            "away": ("离开", "Away")}, normalize_observation_state(obs.get("state")),
+                           ("状态未知", "Unknown state"))
             detail = obs.get("summary")
             if not detail:
                 detail = (tr("没有可显示的场景描述。", "No scene description is available.")

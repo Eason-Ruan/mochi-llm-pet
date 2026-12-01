@@ -90,7 +90,7 @@
         "correction": {
           "origin": "user",
           "correction_id": "user-correction-example",
-          "state": "working",
+          "state": "using",
           "reason": "正在阅读，不适合打断",
           "created_at": "2026-01-01T17:00:00Z",
           "valid_until": "2026-01-01T17:00:10Z"
@@ -104,13 +104,13 @@
             {
               "ref": "user_correction",
               "signal": "user_state",
-              "value": "working",
+              "value": "using",
               "sampled_at": "2026-01-01T17:00:00Z",
               "valid_until": "2026-01-01T17:00:10Z",
               "source": "user"
             }
           ],
-          "state": "working",
+          "state": "using",
           "evidence": [
             "user_correction"
           ],
@@ -131,7 +131,7 @@
     ],
     "UserStateEstimate": [
       {
-        "state": "working",
+        "state": "using",
         "evidence": [
           "input_active"
         ],
@@ -545,7 +545,7 @@
       {
         "origin": "user",
         "correction_id": "user-correction-example",
-        "state": "working",
+        "state": "using",
         "reason": "正在阅读，不适合打断",
         "created_at": "2026-01-01T17:00:00Z",
         "valid_until": "2026-01-01T17:00:10Z"
@@ -577,7 +577,7 @@
           "correction": {
             "origin": "user",
             "correction_id": "user-correction-example",
-            "state": "working",
+            "state": "using",
             "reason": "正在阅读，不适合打断",
             "created_at": "2026-01-01T17:00:00Z",
             "valid_until": "2026-01-01T17:00:10Z"
@@ -591,13 +591,13 @@
               {
                 "ref": "user_correction",
                 "signal": "user_state",
-                "value": "working",
+                "value": "using",
                 "sampled_at": "2026-01-01T17:00:00Z",
                 "valid_until": "2026-01-01T17:00:10Z",
                 "source": "user"
               }
             ],
-            "state": "working",
+            "state": "using",
             "evidence": [
               "user_correction"
             ],
@@ -668,7 +668,7 @@
         "correction": {
           "origin": "user",
           "correction_id": "user-correction-example",
-          "state": "working",
+          "state": "using",
           "reason": "正在阅读，不适合打断",
           "created_at": "2026-01-01T17:00:00Z",
           "valid_until": "2026-01-01T17:00:10Z"

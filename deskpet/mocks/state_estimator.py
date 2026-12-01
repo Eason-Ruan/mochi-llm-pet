@@ -25,7 +25,7 @@ class RuleStateEstimator:
             elif foreground_known:
                 refs.append("external_foreground")
                 details.append(self._evidence(signals, "external_foreground", "application", signals.application))
-                state = "working" if signals.idle_s < 10 else "available"
+                state = "using" if signals.idle_s < 10 else "available"
         if state == "unknown" and not refs:
             refs.append("insufficient_signals")
         return UserStateEstimate(estimator_id=type(self).__name__, based_on_sample_id=signals.sample_id,

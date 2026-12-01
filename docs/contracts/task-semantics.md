@@ -17,7 +17,7 @@ create 之后的命令带 expected_version。每次已接受的任务变更增�
 
 ## 调度与接受规则
 
-hard 的 earliest_at 与 latest_first_delivery_at 必须相等，到期不等待模型。soft 在窗口内 available 时可以显示；working/away/unknown 不作为提前打断的依据，最迟首次展示时使用固定兜底。模型与工具只能建议，TaskService 在接受和执行前校验任务、版本、取消状态、有效期和时间窗。
+hard 的 earliest_at 与 latest_first_delivery_at 必须相等，到期不等待模型。soft 在窗口内 available 时可以显示；using/away/unknown 不作为提前打断的依据，最迟首次展示时使用固定兜底。模型与工具只能建议，TaskService 在接受和执行前校验任务、版本、取消状态、有效期和时间窗。
 
 错误枚举包含 STALE_TASK、STALE_CONTEXT、EXPIRED_REQUEST、CANCELLED、OUTSIDE_WINDOW、DUPLICATE、INVALID_TRANSITION、INVALID_ARGUMENT、NOT_FOUND、TIMEOUT、FAILED、BUDGET_EXCEEDED 和 UNSUPPORTED。状态拒绝是可观察结果，不应静默吞掉。
 

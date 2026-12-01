@@ -25,7 +25,7 @@ def bench():
     return clock, trace, source, pipeline
 
 
-def correct(clock, state='working', ttl=10, identity='c1'):
+def correct(clock, state='using', ttl=10, identity='c1'):
     now = clock.wall_now()
     return UserCorrection(correction_id=identity, state=state, reason='用户明确确认',
                           created_at=now, valid_until=now+timedelta(seconds=ttl))
@@ -63,7 +63,7 @@ def test_raw_capture_time_is_not_refreshed_by_reading(bench):
 
 @pytest.mark.parametrize('idle,application,caps,expected', [
     (200,None,{'idle':True},'away'),
-    (3,'Editor',{'idle':True,'foreground':True},'working'),
+    (3,'Editor',{'idle':True,'foreground':True},'using'),
     (15,'Editor',{'idle':True,'foreground':True},'available'),
     (3,'Editor',{'idle':False,'foreground':True},'unknown'),
     (3,'Editor',{'idle':True,'foreground':False},'unknown'),
@@ -84,7 +84,7 @@ def test_rule_uses_only_available_signal_capabilities(bench, idle, application, 
 def test_estimator_can_change_without_replacing_sampling(bench):
     clock, trace, source, rules = bench
     source.set_signals(application='Editor', idle_s=3)
-    assert rules.read().estimate.state == 'working'
+    assert rules.read().estimate.state == 'using'
     classifier = ScriptedStateEstimator(clock)
     classifier.set_estimate('available', evidence=['scripted_classifier'], ttl_s=5)
     other = ObservationPipeline(clock, source, classifier, trace.emit)
@@ -129,7 +129,7 @@ def test_snapshot_does_not_resample_or_change_service_consumed_frame(bench):
     frame = pipeline.snapshot()
     assert plugin.calls == 1 and frame.observation.raw == one
     consumed = pipeline.read()
-    assert consumed.estimate.state == 'working'
+    assert consumed.estimate.state == 'using'
     assert pipeline.snapshot().observation == consumed
     assert plugin.calls == 2
 
@@ -176,10 +176,10 @@ def test_user_correction_is_independent_of_raw_and_restores_base_on_clear_and_ex
     active = pipeline.apply_correction(correct(clock))
     frame = pipeline.snapshot()
     assert frame.estimated.state == 'available'
-    assert frame.observation.estimate.state == 'working'
+    assert frame.observation.estimate.state == 'using'
     assert frame.correction_status == 'active' and frame.correction.reason == '用户明确确认'
     source.set_signals(idle_s=200)
-    assert pipeline.read().estimate.state == 'working'
+    assert pipeline.read().estimate.state == 'using'
     assert pipeline.snapshot().estimated.state == 'away'
     restored = pipeline.clear_override()
     assert restored.estimate.state == 'away'
@@ -218,7 +218,7 @@ def test_correction_idempotency_and_invalid_correction_leave_state_intact(bench)
         pipeline.apply_correction(correction.model_copy(update={'state':'available'}))
     with pytest.raises(ValueError,match='future'):
         pipeline.apply_correction(correction.model_copy(update={'correction_id':'future','created_at':clock.wall_now()+timedelta(seconds=1)}))
-    assert pipeline.snapshot().observation.estimate.state == 'working'
+    assert pipeline.snapshot().observation.estimate.state == 'using'
 
 
 @pytest.mark.parametrize('failure', ['wrong_sample','outlive','future_evidence','wrong_source','wrong_value','unknown_signal','user_source','shape','exception'])

@@ -289,7 +289,7 @@ def test_fresh_observation_is_rechecked_at_each_visible_effect(business, monkeyp
         assert data["context"]["current"]["context_revision"] == 71
         if invalidated_at == "tool":
             business.clock.advance(1)
-            business.publish(72, "working")
+            business.publish(72, "using")
         results.append(invoke("reminder_present", "show", present_args(item)))
 
     host = host_for(business, turn)
@@ -309,7 +309,7 @@ def test_fresh_observation_is_rechecked_at_each_visible_effect(business, monkeyp
         if invalidated_at == "sound":
             assert presenter.permit(early)
         business.clock.advance(1)
-        business.publish(72, "working")
+        business.publish(72, "using")
         refresh_presenter(presenter, business)
         if invalidated_at == "paint":
             assert not presenter.permit(early)
@@ -573,7 +573,7 @@ def test_chat_relies_on_the_model_but_anchors_reminders_to_the_user_event(busine
 @pytest.mark.parametrize(("status", "state", "opportunity", "allowed"), [
     ("no_data", "unknown", None, False),
     ("expired", "available", "break", False),
-    ("fresh", "working", "break", False),
+    ("fresh", "using", "break", False),
     ("fresh", "available", None, False),
     ("fresh", "available", "break", True),
 ])

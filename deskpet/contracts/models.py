@@ -6,13 +6,17 @@ from enum import Enum
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import (BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints,
+                      ValidationInfo, field_validator, model_validator)
+
+from deskpet.observation_states import ObservationState, normalize_observation_state
 
 SCHEMA_VERSION = 1
 REMINDER_TIMING_CONTEXT_LIMIT = 280
 ReminderTimingContext = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=REMINDER_TIMING_CONTEXT_LIMIT),
 ]
+_ObservationStateField = Annotated[ObservationState, BeforeValidator(normalize_observation_state)]
 
 
 class Model(BaseModel):
@@ -76,11 +80,18 @@ class StateEvidence(Model):
     valid_until: datetime
     source: str
 
+    @field_validator("value", mode="before")
+    @classmethod
+    def normalize_user_state(cls, value, info: ValidationInfo):
+        if info.data.get("signal") == "user_state":
+            return normalize_observation_state(value)
+        return value
+
 
 class UserCorrection(Model):
     origin: Literal["user", "scripted", "automation"] = "user"
     correction_id: str
-    state: Literal["working", "available", "away", "unknown"]
+    state: _ObservationStateField
     reason: str = Field(min_length=1, max_length=500)
     created_at: datetime
     valid_until: datetime
@@ -96,7 +107,7 @@ class UserStateEstimate(Model):
     estimator_id: str = "unspecified"
     based_on_sample_id: str | None = None
     evidence_details: tuple[StateEvidence, ...] = ()
-    state: Literal["working", "available", "away", "unknown"] = "unknown"
+    state: _ObservationStateField = "unknown"
     evidence: tuple[str, ...] = ()
     source: Literal["rule", "scripted", "user", "model"] = "scripted"
     valid_until: datetime | None = None

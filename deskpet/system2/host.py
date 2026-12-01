@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from deskpet.i18n import tr
 from deskpet.m0.observation_input import DesktopObservationInput
 from deskpet.mocks.clock import RealClock
+from deskpet.observation_states import normalize_observation_state
 from deskpet.observation_v2.context import (
     OBSERVATION_CONTEXT_FIELDS, ObservationContext, ObservationContextReader, project_observation_context,
 )
@@ -34,7 +35,10 @@ from .protocol import (
     THINKING_TOOL_ERRORS, THINKING_TOOL_OUTCOMES, EngineReply, ThinkingDelivery, ToolAuthority, TurnRequest,
     publish_thinking,
 )
-from .semantic_policy import background_grants, semantic_background_enabled, text_sharing_allowed
+from .semantic_policy import (
+    USING_DECISION_EXPLANATION, background_grants, normalize_recent_decision, semantic_background_enabled,
+    text_sharing_allowed,
+)
 from .timing_context import condition_digest, verified_route_binding
 from .tool_schema import READ_TOOLS, canonical_tool_name, validate_tool_args
 
@@ -77,7 +81,7 @@ _REASONS = {
     "meeting_preparation": ("该事项有临近的准备时限。", "The time to prepare for this item was running short."),
     "time_sensitive": ("继续等待会影响事项所需的时间。", "Waiting longer would leave too little time for this item."),
     "available": ("当时符合提醒的空档条件。", "It was a suitable time for the reminder."),
-    "working": ("当时正在工作。", "You were working at the time."),
+    "using": USING_DECISION_EXPLANATION,
     "disabled": ("相关设置已关闭。", "This feature is turned off."),
     "model_unavailable": ("这次对话模型没能完成回复。", "The model could not complete its reply."),
     "superseded": ("这条请求已经被后续操作替代。", "A later action replaced this request."),
@@ -476,7 +480,7 @@ class System2Host:
                 log.warning("Immediate System 2 chat cleanup could not finish (%s)", type(error).__name__)
 
     def decision_records(self, *, limit=12):
-        return self._store.decisions(min(max(limit, 1), 50))
+        return tuple(normalize_recent_decision(decision) for decision in self._store.decisions(min(max(limit, 1), 50)))
 
     def jev_shadow_records(self, *, limit=12):
         return self._jev.records(min(max(limit, 1), 50))
@@ -1048,6 +1052,7 @@ class System2Host:
                 recorded = self._lookup(command_id) or recorded
             if recorded is None:
                 recorded = {"call_id": command_id, "status": "timeout", "error_code": "RESULT_UNKNOWN"}
+            declared_reason = normalize_observation_state(declared_reason)
             if declared_reason in _REASONS:
                 recorded = {**recorded, "decision_reason": declared_reason}
             receipts.append((name, recorded))
@@ -1081,7 +1086,7 @@ class System2Host:
             if admission.source == "background" and engine_reply.text.startswith("{"):
                 try:
                     parsed = json.loads(engine_reply.text)
-                    proposed_code = parsed.get("reason_code") if isinstance(parsed, dict) else None
+                    proposed_code = normalize_observation_state(parsed.get("reason_code")) if isinstance(parsed, dict) else None
                     if isinstance(proposed_code, str) and proposed_code in _REASONS:
                         code = proposed_code
                 except (ValueError, TypeError):

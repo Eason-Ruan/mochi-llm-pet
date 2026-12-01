@@ -30,7 +30,7 @@ class Vision:
 class Text:
     model = "test-text"
 
-    def __init__(self, state="working"):
+    def __init__(self, state="using"):
         self.state = state
         self.windows = []
 
@@ -154,7 +154,7 @@ def test_live_round_uses_its_own_fast_frame_or_falls_back_to_system_signals(tmp_
         observations = connection.execute("""
             SELECT state, observed_at, valid_until, invalidated_at FROM effective_observations ORDER BY observation_id
         """).fetchall()
-    assert [row[0] for row in observations] == ["unknown", "working", "working"]
+    assert [row[0] for row in observations] == ["unknown", "using", "using"]
     for seconds, row in zip((0, 30, 60), observations):
         assert datetime.fromisoformat(row[1]) == at(seconds + (2 if vision_delay else 0))
         assert datetime.fromisoformat(row[2]) <= at(seconds + 15)
@@ -256,24 +256,24 @@ def test_wall_rollback_keeps_historical_as_of_and_requires_a_new_live_head(tmp_p
         publish(0, 100, "available")
         first = reader.read_realtime_head(at(1), monotonic_s=101)
         assert first.current.state == "available"
-        publish(10, 110, "working")
-        working = reader.read_realtime_head(at(11), monotonic_s=111)
-        assert working.current.context_revision == first.current.context_revision
-        assert working.publication_cursor == first.publication_cursor + 1
-        assert working.producer_generation == first.producer_generation
+        publish(10, 110, "using")
+        using = reader.read_realtime_head(at(11), monotonic_s=111)
+        assert using.current.context_revision == first.current.context_revision
+        assert using.publication_cursor == first.publication_cursor + 1
+        assert using.producer_generation == first.producer_generation
 
         historical = reader.read_observation_context(at(3))
         assert historical.current.state == "available" and historical.current_status == "fresh"
         rolled_back = reader.read_realtime_head(at(3), monotonic_s=112)
         assert rolled_back.current is None and rolled_back.current_status == "context_changed"
-        assert rolled_back.publication_cursor == working.publication_cursor
+        assert rolled_back.publication_cursor == using.publication_cursor
         assert reader.read_realtime_current(at(13), monotonic_s=113) == (None, "context_changed")
 
         with store.connection:
             store._record_live_sample(at(14), 114)
         publish(14, 114, "available")
         next_head = reader.read_realtime_head(at(14), monotonic_s=114)
-        assert next_head.current.state == "available" and next_head.publication_cursor > working.publication_cursor
+        assert next_head.current.state == "available" and next_head.publication_cursor > using.publication_cursor
         wrong_boot = ObservationContextReader(database, boot_id="other-boot")
         assert wrong_boot.read_realtime_current(at(14), monotonic_s=114) == (None, "context_changed")
 
@@ -290,6 +290,50 @@ def test_resume_gap_revokes_head_before_the_producer_runs_again(tmp_path):
         assert reader.read_current(at(4))[1] == "fresh"
 
 
+def test_mixed_legacy_and_canonical_publications_keep_the_same_state_and_scene(tmp_path):
+    database = tmp_path / "live.sqlite"
+    reader = ObservationContextReader(database, boot_id="test-boot")
+    with pipeline.ObservationStore(database, live=True, boot_id="test-boot") as store:
+        store.begin_live_run(at(0), monotonic_s=100)
+        sample = stable(0)
+        recorder = ActivityRecorder(store)
+        recorder.observe(sample)
+        with store.connection:
+            store._record_live_sample(at(0), 100, sample=sample, activity=recorder.current_activity)
+        store.save_observation(Observation("work", "using", None, (), at(0), None, 1),
+                               published_at=at(0), monotonic_s=100)
+        assert store.connection.execute("SELECT state FROM effective_observations").fetchone()[0] == "using"
+        assert store.connection.execute("SELECT reason FROM realtime_observation_departure").fetchone()[0] == "using"
+        with store.connection:
+            store.connection.execute("UPDATE effective_observations SET state='working'")
+            store.connection.execute("UPDATE realtime_observation_departure SET reason='working'")
+
+        legacy = reader.read_realtime_bridge(at(0), monotonic_s=100)
+        assert legacy.head.current.state == legacy.departure_reason == "using"
+        assert legacy.departure_through_cursor == legacy.head.publication_cursor == 1
+        store.save_observation(Observation("work", "using", None, (), at(1), None, 1),
+                               published_at=at(1), monotonic_s=101)
+        current = reader.read_realtime_head(at(1), monotonic_s=101)
+        generation = current.producer_generation
+        assert reader.prior_wait_evidence(1, generation)["activity_state"] == "using"
+        assert reader.same_published_state(1, 2, revision=1, state="using", generation=generation)
+        assert not reader.presentation_context_changed(1, 2, revision=1, generation=generation, now=at(1))
+        assert not reader.presentation_context_changed(
+            1, 2, revision=1, generation=generation, now=at(1), allow_same_work_transition=True,
+        )
+        history = reader.read_observation_context(at(1)).history
+        assert [(segment.state, segment.sample_count) for segment in history.segments] == [("using", 2)]
+        rows = store.connection.execute("SELECT state FROM effective_observations ORDER BY observation_id")
+        assert [row["state"] for row in rows] == ["working", "using"]
+        store.save_observation(Observation("work", "available", None, (), at(2), None, 2),
+                               published_at=at(2), monotonic_s=102)
+        assert not reader.same_published_state(1, 3, revision=1, state="using", generation=generation)
+        assert reader.presentation_context_changed(1, 3, revision=1, generation=generation, now=at(2))
+        assert not reader.presentation_context_changed(
+            1, 3, revision=1, generation=generation, now=at(2), allow_same_work_transition=True,
+        )
+
+
 @pytest.mark.parametrize("next_generation", [False, True])
 def test_older_read_transaction_cannot_revive_a_superseded_head(tmp_path, next_generation):
     database = tmp_path / "live.sqlite"
@@ -304,9 +348,9 @@ def test_older_read_transaction_cannot_revive_a_superseded_head(tmp_path, next_g
                 store.begin_live_run(at(2), monotonic_s=102)
                 assert reader.read_realtime_current(at(2), monotonic_s=102) == (None, "context_changed")
             else:
-                store.save_observation(Observation("work", "working", None, (), at(2), at(17), 1),
+                store.save_observation(Observation("work", "using", None, (), at(2), at(17), 1),
                                        published_at=at(2), monotonic_s=102)
-                assert reader.read_realtime_head(at(2), monotonic_s=102).current.state == "working"
+                assert reader.read_realtime_head(at(2), monotonic_s=102).current.state == "using"
             assert reader._live_head(older, at(1), 101).current is None
 
 
