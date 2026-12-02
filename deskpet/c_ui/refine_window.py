@@ -406,7 +406,8 @@ class RefinePet(DesktopPet):
     collapsed = pyqtSignal()
     home_moved = pyqtSignal(QPoint)
 
-    def __init__(self, *, diagnostics=True, voice_available=True, home=None, thinking_available=False):
+    def __init__(self, *, diagnostics=True, voice_available=True, home=None, thinking_available=False,
+                 native_thinking_control=True):
         super().__init__()
         self.setWindowTitle("Mochi")
         if sys.platform == "darwin":
@@ -461,7 +462,8 @@ class RefinePet(DesktopPet):
             compact_widths = {"reminders": 63, "work": 33, "input": 41, "settings": 32}
             controls = [(key, label, compact_widths.get(key, width)) for key, label, width in controls]
         for key, label, width in controls:
-            native_control = key == "thinking" and QGuiApplication.platformName() == "cocoa"
+            native_control = (key == "thinking" and native_thinking_control
+                              and QGuiApplication.platformName() == "cocoa")
             parent = self if native_control else self.toolbar
             button = _button(parent, f"refine-menu-{key}", label, width, 40, hold=key == "input")
             self.buttons[key] = button

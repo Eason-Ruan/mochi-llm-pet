@@ -70,6 +70,20 @@ once in a particular language,
 use `open -n .mochi-native/Mochi.app --args --language en` on macOS or
 `uv run --locked python -m deskpet --language en` on Windows. Use `zh` for Chinese.
 
+## Intro demo on macOS
+
+Mochi Intro showcases the desktop views and reminder states with sample data.
+It runs offline with a temporary profile and its own macOS bundle identity.
+
+```sh
+uv run --locked python scripts/build_mochi_macos.py --intro
+open '.mochi-native/Mochi Intro.app'
+uv run --locked python -m deskpet.intro --language zh --export /tmp/mochi-intro-screenshots
+```
+
+The export writes a transparent PNG for each scene. Use `--language en` for
+English screenshots. The system notification scene is a preview inside Intro.
+
 ## Configure System 2 and Observation
 
 Each role has its own **API Base URL**, **API Key**, and **model**. The
